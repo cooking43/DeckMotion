@@ -1,0 +1,54 @@
+{
+  "tag": "v1.0.0",
+  "repository": "cooking43/DeckMotion",
+  "assets": {
+    "full_leg/student": {
+      "name": "deckmotion-full-leg-student-v1.zip",
+      "bytes": 1643759873,
+      "sha256": "b8531ad0b170dc02dec0a0ff0bb9f4c98fa5ded0bde2bc6c4941c484dd77eac3",
+      "base": "models",
+      "folder": "full_leg/student",
+      "content_bytes": 1643759577
+    },
+    "full_leg/teacher": {
+      "name": "deckmotion-full-leg-teacher-v1.zip",
+      "bytes": 1644041628,
+      "sha256": "0c5b41f2c6e53b4b048c0175b91b7f5e8048535e52c5866e1099fe1ad466cd8a",
+      "base": "models",
+      "folder": "full_leg/teacher",
+      "content_bytes": 1644041182
+    },
+    "no_leg/student": {
+      "name": "deckmotion-no-leg-student-v1.zip",
+      "bytes": 1643760038,
+      "sha256": "3d988d3d2273a96c6ce3f3d873c80c9fd5def9bd0e8aa6e86f575d94b3f59905",
+      "base": "models",
+      "folder": "no_leg/student",
+      "content_bytes": 1643759750
+    },
+    "no_leg/teacher": {
+      "name": "deckmotion-no-leg-teacher-v1.zip",
+      "bytes": 1644041789,
+      "sha256": "f7037a4b843bfc59366808bc602d5b045c6cb47b7fa7d3258e5953693b0d794f",
+      "base": "models",
+      "folder": "no_leg/teacher",
+      "content_bytes": 1644041355
+    },
+    "raw": {
+      "name": "deckmotion-raw-v1.zip",
+      "bytes": 47371574,
+      "sha256": "359614aa5807dc5c0b9b9ed4769dd22baf2cf5860afa6072e8eeecbad6d5ab93",
+      "base": "dataset",
+      "folder": "deckmotion-raw-v1",
+      "content_bytes": 47380610
+    },
+    "paired": {
+      "name": "deckmotion-v1.zip",
+      "bytes": 89199662,
+      "sha256": "d662a13f9835bfea89fe4fb577bb6fd7aa429b98d60790a9687828b730cb1b6e",
+      "base": "dataset",
+      "folder": "deckmotion-v1",
+      "content_bytes": 90512690
+    }
+  }
+}

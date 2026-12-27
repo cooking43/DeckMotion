@@ -1,0 +1,2337 @@
+diff --git a/holomotion/src/algo/algo_base.py b/holomotion/src/algo/algo_base.py
+index 5a2cd9e..8f9b056 100644
+--- a/holomotion/src/algo/algo_base.py
++++ b/holomotion/src/algo/algo_base.py
+@@ -506,7 +506,8 @@ class BaseOnpolicyRL:
+                 obs_td,
+                 actions=None,
+                 mode=actor_mode,
+-                update_obs_norm=update_obs_norm,
++                update_obs_norm=update_obs_norm
++                and not bool(self.config.get("freeze_actor_obs_norm", False)),
+                 **forward_kwargs,
+             )
+             critic_out: TensorDict | None = None
+diff --git a/holomotion/src/algo/ppo.py b/holomotion/src/algo/ppo.py
+index decc69f..7f6a331 100644
+--- a/holomotion/src/algo/ppo.py
++++ b/holomotion/src/algo/ppo.py
+@@ -917,9 +917,10 @@ class PPO(BaseOnpolicyRL):
+             swapped = motion_cmd.apply_cache_swap_if_pending_barrier(
+                 accelerator=self.accelerator
+             )
+-            if swapped and hasattr(motion_cmd, "_link_observation_adapter"):
++            if swapped:
+                 isaac_env.scene.write_data_to_sim()
+                 isaac_env.sim.forward()
++                isaac_env.scene.update(isaac_env.step_dt)
+                 env_ids = motion_cmd._filter_env_ids_for_motion_task(
+                     torch.arange(self.env.num_envs, device=self.device)
+                 )
+diff --git a/holomotion/src/env/isaaclab_components/isaaclab_motion_tracking_command.py b/holomotion/src/env/isaaclab_components/isaaclab_motion_tracking_command.py
+index 1d26201..a0982d4 100644
+--- a/holomotion/src/env/isaaclab_components/isaaclab_motion_tracking_command.py
++++ b/holomotion/src/env/isaaclab_components/isaaclab_motion_tracking_command.py
+@@ -258,6 +258,9 @@ class RefMotionCommand(CommandTerm):
+         mcfg = OmegaConf.create(self.cfg.motion_lib_cfg)
+         self.mcfg = mcfg
+         backend = str(mcfg.get("backend", "hdf5")).lower()
++        defer_cache_priming = str(
++            mcfg.get("sampling_strategy", "uniform")
++        ).lower() in {"source_adaptive", "weighted_bin", "curriculum"}
+         self._motion_cache = None
+         if backend in ("hdf5", "hdf5_simple"):
+             # Support multi-root configuration while keeping single-root
+@@ -266,9 +269,7 @@ class RefMotionCommand(CommandTerm):
+             val_hdf5_roots = mcfg.get("val_hdf5_roots", None)
+ 
+             if train_hdf5_roots:
+-                train_roots, _ = normalize_hdf5_root_entries(
+-                    train_hdf5_roots
+-                )
++                train_roots, _ = normalize_hdf5_root_entries(train_hdf5_roots)
+             else:
+                 hdf5_root = mcfg.get("hdf5_root")
+                 if hdf5_root is None:
+@@ -495,6 +496,10 @@ class RefMotionCommand(CommandTerm):
+                 ),
+                 seed=int(self.cfg.seed),
+                 loader_timeout=float(dataloader_cfg.get("timeout", 0.0)),
++                defer_priming=defer_cache_priming,
++                deduplicate_windows=bool(
++                    cache_cfg.get("deduplicate_windows", False)
++                ),
+             )
+             cache = self._motion_cache
+             logger.info(
+@@ -527,9 +532,7 @@ class RefMotionCommand(CommandTerm):
+ 
+             train_hdf5_roots = mcfg.get("train_hdf5_roots", None)
+             if train_hdf5_roots:
+-                train_roots, _ = normalize_hdf5_root_entries(
+-                    train_hdf5_roots
+-                )
++                train_roots, _ = normalize_hdf5_root_entries(train_hdf5_roots)
+             else:
+                 hdf5_root = mcfg.get("hdf5_root", None)
+                 train_roots = [str(hdf5_root)] if hdf5_root is not None else []
+@@ -670,6 +673,10 @@ class RefMotionCommand(CommandTerm):
+                 ),
+                 seed=int(self.cfg.seed),
+                 loader_timeout=float(dataloader_cfg.get("timeout", 0.0)),
++                defer_priming=defer_cache_priming,
++                deduplicate_windows=bool(
++                    cache_cfg.get("deduplicate_windows", False)
++                ),
+                 **cache_kwargs,
+             )
+             cache = self._motion_cache
+@@ -878,6 +885,7 @@ class RefMotionCommand(CommandTerm):
+ 
+     def _init_per_env_cache(self):
+         """Initialize per-env cache for motion tracking."""
++        self._validate_cached_reference_joint_limits()
+         self._clip_indices = torch.zeros(
+             self.num_envs, dtype=torch.long, device=self.device
+         )
+@@ -1614,11 +1622,11 @@ class RefMotionCommand(CommandTerm):
+         self._failure_replay_count[env_ids] += 1
+         self._reward_sum_since_assign[env_ids] = 0.0
+         self._step_count_since_assign[env_ids] = 0.0
+-        if hasattr(self, "_link_observation_adapter"):
+-            self._reference_observation_cache = {}
++        self._reference_observation_cache = {}
+         self._update_ref_motion_state_from_cache(env_ids=env_ids)
+         self._align_root_to_ref(env_ids)
+         self._align_dof_to_ref(env_ids)
++        self._reference_observation_cache = {}
+         if (
+             hasattr(self, "_link_observation_adapter")
+             and not self._failure_replay_cfg.preserve_mode_mask
+@@ -1710,6 +1718,7 @@ class RefMotionCommand(CommandTerm):
+ 
+         # Advance cache and reset counters
+         self._motion_cache.advance()
++        self._validate_cached_reference_joint_limits()
+         self._maybe_dump_sampled_motion_keys()
+         self._swap_pending = False
+         self._swap_step_counter = 0
+@@ -1726,15 +1735,14 @@ class RefMotionCommand(CommandTerm):
+         self._start_frame_indices[motion_ids] = frame_idx
+         self._reward_sum_since_assign[motion_ids] = 0.0
+         self._step_count_since_assign[motion_ids] = 0.0
+-        if hasattr(self, "_link_observation_adapter"):
+-            self._reference_observation_cache = {}
++        self._reference_observation_cache = {}
+         self._update_ref_motion_state_from_cache(env_ids=motion_ids)
+ 
+         # Realign robot states to the new reference
+         self._align_root_to_ref(motion_ids)
+         self._align_dof_to_ref(motion_ids)
++        self._reference_observation_cache = {}
+         if hasattr(self, "_link_observation_adapter"):
+-            self._reference_observation_cache = {}
+             self._link_observation_adapter.resample_mask(motion_ids)
+ 
+         # Reset per-episode timeout bookkeeping for consistency
+@@ -1766,6 +1774,24 @@ class RefMotionCommand(CommandTerm):
+         del env_ids
+         return None
+ 
++    def _validate_cached_reference_joint_limits(self):
++        """Reject incompatible H1-2 targets once per cache load, before resets."""
++        motion_cfg = getattr(self.cfg, "motion_lib_cfg", {})
++        if not motion_cfg.get("strict_reference_joint_limits", False):
++            return
++        positions = self._motion_cache.current_batch.tensors["ref_dof_pos"]
++        positions = positions[..., self.urdf2sim_dof_idx]
++        limits = self.robot.data.soft_joint_pos_limits[0].to(positions.device)
++        excess = torch.maximum(
++            limits[:, 0] - positions, positions - limits[:, 1]
++        ).clamp_min(0)
++        if not torch.isfinite(positions).all() or excess.max() > 1e-6:
++            raise ValueError(
++                "Reference/soft-limit conflict in motion cache: "
++                f"maximum violation={excess.max().item():.8f} rad. "
++                "Prepare an H1-2 training reference inside the configured soft limits."
++            )
++
+     def _get_ref_state_array(
+         self,
+         base_key: str,
+@@ -1781,7 +1807,10 @@ class RefMotionCommand(CommandTerm):
+             Tensor of shape ``[num_envs, 1 + n_fut_frames, ...]`` gathered for
+             the envs' current clip/frame assignments.
+         """
+-        if base_key in {"dof_vel", "root_vel", "root_ang_vel"} and prefix == "ref_":
++        if (
++            base_key in {"dof_vel", "root_vel", "root_ang_vel"}
++            and prefix == "ref_"
++        ):
+             kinematics = self._get_reference_observation_kinematics(prefix)
+             return {
+                 "dof_vel": kinematics.dof_vel,
+@@ -1890,7 +1919,9 @@ class RefMotionCommand(CommandTerm):
+             )
+             terms = derive_motion_actor_terms_torch(
+                 MotionActorObservationInput(
+-                    reference_qpos=self._get_reference_qpos_with_context(prefix),
++                    reference_qpos=self._get_reference_qpos_with_context(
++                        prefix
++                    ),
+                     robot_root_quat_wxyz=self.robot.data.root_quat_w,
+                     robot_root_angvel_local=self.robot.data.root_ang_vel_b,
+                     robot_dof_pos=self.robot.data.joint_pos,
+@@ -2784,9 +2815,7 @@ class RefMotionCommand(CommandTerm):
+             dim=-1,
+         )
+ 
+-    def get_ref_motion_amp_obs_cur(
+-        self, prefix: str = "ref_"
+-    ) -> torch.Tensor:
++    def get_ref_motion_amp_obs_cur(self, prefix: str = "ref_") -> torch.Tensor:
+         """AMP observation aligned with RSL reference (current frame)."""
+         return self._build_amp_obs_from_ref_state(0, prefix=prefix)
+ 
+@@ -3102,13 +3131,13 @@ class RefMotionCommand(CommandTerm):
+         self._start_frame_indices[idxs] = frame_idx
+         self._reward_sum_since_assign[idxs] = 0.0
+         self._step_count_since_assign[idxs] = 0.0
+-        if hasattr(self, "_link_observation_adapter"):
+-            self._reference_observation_cache = {}
++        # MLP actor terms and reference velocities share this cache too.
++        self._reference_observation_cache = {}
+         self._update_ref_motion_state_from_cache(env_ids=idxs)
+         self._align_root_to_ref(idxs)
+         self._align_dof_to_ref(idxs)
++        self._reference_observation_cache = {}
+         if hasattr(self, "_link_observation_adapter"):
+-            self._reference_observation_cache = {}
+             self._link_observation_adapter.resample_mask(idxs)
+ 
+     def _filter_env_ids_for_motion_task(
+@@ -3301,8 +3330,10 @@ class RefMotionCommand(CommandTerm):
+         )
+ 
+     def force_realign_offline_eval_no_perturb(self, env_ids) -> None:
++        self._reference_observation_cache = {}
+         self.force_realign_root_state_to_ref_no_perturb(env_ids)
+         self.force_realign_dof_state_to_ref_no_perturb(env_ids)
++        self._reference_observation_cache = {}
+ 
+     def _update_command(self):
+         self._reference_observation_cache = {}
+@@ -3361,14 +3392,13 @@ class RefMotionCommand(CommandTerm):
+             self._start_frame_indices[resample_ids] = frame_idx
+             self._reward_sum_since_assign[resample_ids] = 0.0
+             self._step_count_since_assign[resample_ids] = 0.0
+-            if hasattr(self, "_link_observation_adapter"):
+-                self._reference_observation_cache = {}
++            self._reference_observation_cache = {}
+             # Realign robot state
+             self._update_ref_motion_state_from_cache(env_ids=resample_ids)
+             self._align_root_to_ref(resample_ids)
+             self._align_dof_to_ref(resample_ids)
++            self._reference_observation_cache = {}
+             if hasattr(self, "_link_observation_adapter"):
+-                self._reference_observation_cache = {}
+                 self._link_observation_adapter.resample_mask(resample_ids)
+             # Mark motion end
+             self._motion_end_mask[motion_ids] = False
+diff --git a/holomotion/src/env/isaaclab_components/isaaclab_scene.py b/holomotion/src/env/isaaclab_components/isaaclab_scene.py
+index 03ac47f..13bfc48 100644
+--- a/holomotion/src/env/isaaclab_components/isaaclab_scene.py
++++ b/holomotion/src/env/isaaclab_components/isaaclab_scene.py
+@@ -37,6 +37,9 @@ from holomotion.src.env.isaaclab_components.unitree_actuators import (
+     UnitreeErfiActuator,
+     UnitreeErfiActuatorCfg,
+ )
++from holomotion.src.motion_tracking.joint_limits import (
++    soft_joint_pos_limit_factor,
++)
+ from holomotion.src.utils.g1_variants import (
+     ResolvedRobotVariant,
+     prepare_shared_file_cache,
+@@ -328,7 +331,7 @@ class SceneFunctions:
+                 joint_pos=default_joint_positions,
+                 joint_vel={".*": 0.0},
+             ),
+-            soft_joint_pos_limit_factor=0.9,
++            soft_joint_pos_limit_factor=soft_joint_pos_limit_factor(config),
+             actuators=actuators,
+         )
+ 
+diff --git a/holomotion/src/evaluation/checkpoint_onnx_parity.py b/holomotion/src/evaluation/checkpoint_onnx_parity.py
+index 4ecf5e9..98e6c2e 100644
+--- a/holomotion/src/evaluation/checkpoint_onnx_parity.py
++++ b/holomotion/src/evaluation/checkpoint_onnx_parity.py
+@@ -126,7 +126,7 @@ def construct_checkpoint_actor(config, example):
+     actor = actor_wrapper_cls(
+         obs_schema=schema,
+         module_config_dict=actor_cfg,
+-        num_actions=29,
++        num_actions=layout["dof_count"],
+         init_noise_std=float(algo.init_noise_std),
+         obs_example=example,
+     )
+diff --git a/holomotion/src/motion_tracking/actor_observation.py b/holomotion/src/motion_tracking/actor_observation.py
+index 32090bb..e9e628e 100644
+--- a/holomotion/src/motion_tracking/actor_observation.py
++++ b/holomotion/src/motion_tracking/actor_observation.py
+@@ -7,7 +7,8 @@ import warp as wp
+ 
+ from .reference_observation import (
+     REFERENCE_DOF_DIM,
+-    REFERENCE_QPOS_DIM,
++    SUPPORTED_DOF_DIMS,
++    SUPPORTED_QPOS_DIMS,
+     derive_reference_kinematics_torch,
+ )
+ 
+@@ -171,9 +172,9 @@ def _motion_actor_observation_kernel(
+     output: wp.array2d(dtype=float),
+ ):
+     index = wp.tid()
+-    observation_dim = (
+-        MOTION_ACTOR_CURRENT_DIM + num_future_frames * MOTION_ACTOR_FUTURE_DIM
+-    )
++    num_dofs = robot_dof_pos.shape[1]
++    current_dim = 18 + 4 * num_dofs
++    observation_dim = current_dim + num_future_frames * (18 + num_dofs)
+     batch = index // observation_dim
+     element = index - batch * observation_dim
+     current = current_index
+@@ -184,14 +185,14 @@ def _motion_actor_observation_kernel(
+         output[batch, element] = root_linvel_local[batch, current, element - 3]
+     elif element < 9:
+         output[batch, element] = root_angvel_local[batch, current, element - 6]
+-    elif element < 38:
++    elif element < 9 + num_dofs:
+         dof = element - 9
+         output[batch, element] = qpos[
+             batch, current, 7 + reference_dof_indices[dof]
+         ]
+-    elif element == 38:
++    elif element == 9 + num_dofs:
+         output[batch, element] = qpos[batch, current, 2]
+-    elif element < 41:
++    elif element < 12 + num_dofs:
+         robot_quat = _normalize_quat_wxyz(
+             wp.vec4(
+                 robot_root_quat_wxyz[batch, 0],
+@@ -223,11 +224,11 @@ def _motion_actor_observation_kernel(
+         yaw_error = _yaw_from_quat_wxyz(ref_quat) - _yaw_from_quat_wxyz(
+             robot_quat
+         )
+-        if element == 39:
++        if element == 10 + num_dofs:
+             output[batch, element] = wp.sin(yaw_error)
+         else:
+             output[batch, element] = wp.cos(yaw_error)
+-    elif element < 44:
++    elif element < 15 + num_dofs:
+         robot_quat = _normalize_quat_wxyz(
+             wp.vec4(
+                 robot_root_quat_wxyz[batch, 0],
+@@ -237,28 +238,34 @@ def _motion_actor_observation_kernel(
+             )
+         )
+         output[batch, element] = _projected_gravity_component(
+-            robot_quat, element - 41
++            robot_quat, element - 12 - num_dofs
+         )
+-    elif element < 47:
+-        output[batch, element] = robot_root_angvel_local[batch, element - 44]
+-    elif element < 76:
+-        dof = element - 47
++    elif element < 18 + num_dofs:
++        output[batch, element] = robot_root_angvel_local[
++            batch, element - 15 - num_dofs
++        ]
++    elif element < 18 + 2 * num_dofs:
++        dof = element - 18 - num_dofs
+         output[batch, element] = (
+             robot_dof_pos[batch, dof] - default_dof_pos[batch, dof]
+         )
+-    elif element < 105:
+-        output[batch, element] = robot_dof_vel[batch, element - 76]
+-    elif element < MOTION_ACTOR_CURRENT_DIM:
+-        output[batch, element] = last_action[batch, element - 105]
++    elif element < 18 + 3 * num_dofs:
++        output[batch, element] = robot_dof_vel[
++            batch, element - 18 - 2 * num_dofs
++        ]
++    elif element < current_dim:
++        output[batch, element] = last_action[
++            batch, element - 18 - 3 * num_dofs
++        ]
+     else:
+-        future_element = element - MOTION_ACTOR_CURRENT_DIM
+-        dof_count = num_future_frames * REFERENCE_DOF_DIM
++        future_element = element - current_dim
++        dof_count = num_future_frames * num_dofs
+         height_count = num_future_frames
+         vec3_count = num_future_frames * 3
+         yaw_count = num_future_frames * 2
+         if future_element < dof_count:
+-            future_index = future_element // REFERENCE_DOF_DIM
+-            dof = future_element - future_index * REFERENCE_DOF_DIM
++            future_index = future_element // num_dofs
++            dof = future_element - future_index * num_dofs
+             frame = current + 1 + future_index
+             output[batch, element] = qpos[
+                 batch, frame, 7 + reference_dof_indices[dof]
+@@ -365,11 +372,12 @@ def _motion_actor_observation_kernel(
+             )
+ 
+ 
+-def motion_actor_observation_dim(num_future_frames: int) -> int:
+-    return (
+-        MOTION_ACTOR_CURRENT_DIM
+-        + int(num_future_frames) * MOTION_ACTOR_FUTURE_DIM
+-    )
++def motion_actor_observation_dim(
++    num_future_frames: int, num_dofs: int = REFERENCE_DOF_DIM
++) -> int:
++    if num_dofs not in SUPPORTED_DOF_DIMS:
++        raise ValueError(f"Unsupported actor joint count: {num_dofs}")
++    return 18 + 4 * num_dofs + int(num_future_frames) * (18 + num_dofs)
+ 
+ 
+ def launch_motion_actor_observation_warp(
+@@ -395,9 +403,19 @@ def launch_motion_actor_observation_warp(
+     dof_vel_wp, root_linvel_local_wp, root_angvel_local_wp, gravity_wp = (
+         kinematics
+     )
++    num_dofs = qpos_wp.shape[2] - 7
++    width = motion_actor_observation_dim(num_future_frames, num_dofs)
++    if tuple(output_wp.shape) != (qpos_wp.shape[0], width):
++        raise ValueError(
++            "Actor output shape differs from the selected robot contract"
++        )
++    if robot_dof_pos_wp.shape[1] != num_dofs:
++        raise ValueError(
++            "Robot state and reference have different joint counts"
++        )
+     wp.launch(
+         _motion_actor_observation_kernel,
+-        dim=qpos_wp.shape[0] * motion_actor_observation_dim(num_future_frames),
++        dim=qpos_wp.shape[0] * width,
+         inputs=[
+             qpos_wp,
+             dof_vel_wp,
+@@ -444,11 +462,12 @@ def build_motion_actor_observation_torch(
+     if qpos.ndim == 2:
+         qpos = qpos.unsqueeze(0)
+     qpos = qpos.to(dtype=torch.float32).contiguous()
+-    if qpos.ndim != 3 or qpos.shape[-1] != REFERENCE_QPOS_DIM:
++    if qpos.ndim != 3 or qpos.shape[-1] not in SUPPORTED_QPOS_DIMS:
+         raise ValueError(
+-            f"reference_qpos must be [B,T,{REFERENCE_QPOS_DIM}], got {tuple(qpos.shape)}"
++            f"reference_qpos must be [B,T,D] with D in {SUPPORTED_QPOS_DIMS}, got {tuple(qpos.shape)}"
+         )
+     batch, frames, _ = qpos.shape
++    num_dofs = qpos.shape[-1] - 7
+     future_end = int(current_index) + 1 + int(num_future_frames)
+     if int(current_index) < 0 or future_end > frames:
+         raise ValueError(
+@@ -468,30 +487,26 @@ def build_motion_actor_observation_torch(
+     robot_angvel = prepare(
+         inputs.robot_root_angvel_local, 3, "robot_root_angvel_local"
+     )
+-    robot_dof_pos = prepare(
+-        inputs.robot_dof_pos, REFERENCE_DOF_DIM, "robot_dof_pos"
+-    )
+-    robot_dof_vel = prepare(
+-        inputs.robot_dof_vel, REFERENCE_DOF_DIM, "robot_dof_vel"
+-    )
+-    last_action = prepare(inputs.last_action, REFERENCE_DOF_DIM, "last_action")
++    robot_dof_pos = prepare(inputs.robot_dof_pos, num_dofs, "robot_dof_pos")
++    robot_dof_vel = prepare(inputs.robot_dof_vel, num_dofs, "robot_dof_vel")
++    last_action = prepare(inputs.last_action, num_dofs, "last_action")
+     default_dof_pos = prepare(
+-        inputs.default_dof_pos, REFERENCE_DOF_DIM, "default_dof_pos"
++        inputs.default_dof_pos, num_dofs, "default_dof_pos"
+     )
+     if default_dof_pos.shape[0] == 1 and batch != 1:
+         default_dof_pos = default_dof_pos.expand(batch, -1).contiguous()
+ 
+     indices = inputs.reference_dof_indices
+     if indices is None:
+-        indices = torch.arange(
+-            REFERENCE_DOF_DIM, device=qpos.device, dtype=torch.int32
+-        )
++        indices = torch.arange(num_dofs, device=qpos.device, dtype=torch.int32)
+     else:
+         indices = indices.to(
+             device=qpos.device, dtype=torch.int32
+         ).contiguous()
+-    if indices.ndim != 1 or indices.numel() != REFERENCE_DOF_DIM:
+-        raise ValueError("reference_dof_indices must contain 29 indices")
++    if indices.ndim != 1 or indices.numel() != num_dofs:
++        raise ValueError(
++            f"reference_dof_indices must contain {num_dofs} indices"
++        )
+ 
+     alignment = inputs.reference_yaw_alignment_wxyz
+     use_alignment = alignment is not None
+@@ -511,7 +526,7 @@ def build_motion_actor_observation_torch(
+         fps=fps,
+     )
+     output = torch.empty(
+-        (batch, motion_actor_observation_dim(num_future_frames)),
++        (batch, motion_actor_observation_dim(num_future_frames, num_dofs)),
+         device=qpos.device,
+         dtype=torch.float32,
+     )
+@@ -556,13 +571,14 @@ def derive_motion_actor_terms_torch(
+         current_index=current_index,
+         num_future_frames=num_future_frames,
+     )
+-    widths = (3, 3, 3, 29, 1, 2, 3, 3, 29, 29, 29)
++    num_dofs = inputs.reference_qpos.shape[-1] - 7
++    widths = (3, 3, 3, num_dofs, 1, 2, 3, 3, num_dofs, num_dofs, num_dofs)
+     terms: dict[str, torch.Tensor] = {}
+     offset = 0
+     for name, width in zip(MOTION_ACTOR_CURRENT_TERMS, widths, strict=True):
+         terms[name] = observation[:, offset : offset + width]
+         offset += width
+-    future_widths = (29, 1, 3, 3, 3, 2, 6)
++    future_widths = (num_dofs, 1, 3, 3, 3, 2, 6)
+     for name, width in zip(
+         MOTION_ACTOR_FUTURE_TERMS, future_widths, strict=True
+     ):
+diff --git a/holomotion/src/motion_tracking/link_actor_packing.py b/holomotion/src/motion_tracking/link_actor_packing.py
+index 9493973..1eb1290 100644
+--- a/holomotion/src/motion_tracking/link_actor_packing.py
++++ b/holomotion/src/motion_tracking/link_actor_packing.py
+@@ -52,6 +52,11 @@ def link_future_terms(
+ 
+ def link_actor_layout(link_config, obs_schema=None):
+     """Derive atomic shapes and validate the saved term order."""
++    version = link_config.get("schema_version", "g1_link_xz6d_v1")
++    dofs_by_version = {"g1_link_xz6d_v1": 29, "h1_2_link_xz6d_v1": 27}
++    if version not in dofs_by_version:
++        raise ValueError(f"Unsupported saved link schema version: {version}")
++    dofs = dofs_by_version[version]
+     include = link_config.get("include_error_terms", True)
+     include_future_link_mask = link_config.get(
+         "include_future_link_mask", False
+@@ -69,7 +74,7 @@ def link_actor_layout(link_config, obs_schema=None):
+     shapes = dict(
+         zip(
+             LINK_CURRENT_TERMS,
+-            [(3,), (3,), (29,), (29,), (29,), (1,), (links,), (frames,)],
++            [(3,), (3,), (dofs,), (dofs,), (dofs,), (1,), (links,), (frames,)],
+             strict=True,
+         )
+     )
+@@ -100,6 +105,8 @@ def link_actor_layout(link_config, obs_schema=None):
+     import math
+ 
+     return {
++        "dof_count": dofs,
++        "proprioception_dim": 6 + 3 * dofs,
+         "reference_horizon": max(offsets),
+         "include_error_terms": include,
+         "include_future_link_mask": include_future_link_mask,
+@@ -143,11 +150,14 @@ def link_actor_atomic_terms(
+ 
+ 
+ def pack_link_actor_current(
+-    proprioception: torch.Tensor, command: LinkObservation
++    proprioception: torch.Tensor, command: LinkObservation, *, dof_count=29
+ ) -> torch.Tensor:
+-    """Concatenate unchanged 93D proprio/action with height and validity."""
+-    if proprioception.ndim != 2 or proprioception.shape[-1] != 93:
+-        raise ValueError("Expected proprioception [B,93] for the 29-DoF actor")
++    """Concatenate named robot proprioception/action with height and validity."""
++    width = 6 + 3 * dof_count
++    if proprioception.ndim != 2 or proprioception.shape[-1] != width:
++        raise ValueError(
++            f"Expected proprioception [B,{width}] for the {dof_count}-DoF actor"
++        )
+     return torch.cat(
+         (
+             proprioception,
+@@ -184,11 +194,15 @@ def pack_link_actor_observation(
+     command: LinkObservation,
+     include_error_terms=True,
+     include_future_link_mask=False,
++    *,
++    dof_count=29,
+ ) -> torch.Tensor:
+     """Return current followed by future, matching the saved actor schema."""
+     return torch.cat(
+         (
+-            pack_link_actor_current(proprioception, command),
++            pack_link_actor_current(
++                proprioception, command, dof_count=dof_count
++            ),
+             pack_link_actor_future(
+                 command, include_error_terms, include_future_link_mask
+             ),
+diff --git a/holomotion/src/motion_tracking/reference_observation.py b/holomotion/src/motion_tracking/reference_observation.py
+index b8307c6..870d71e 100644
+--- a/holomotion/src/motion_tracking/reference_observation.py
++++ b/holomotion/src/motion_tracking/reference_observation.py
+@@ -10,14 +10,20 @@ from typing import Any
+ import numpy as np
+ import warp as wp
+ 
+-from holoretarget.schema import DOF_POS_DIM, QPOS_DIM
++from holoretarget.schema import DOF_POS_DIM, QPOS_DIM, ROBOT_SCHEMAS
+ 
+ 
+ REFERENCE_DOF_DIM = DOF_POS_DIM
+ REFERENCE_QPOS_DIM = QPOS_DIM
+ ROOT_POS_SLICE = slice(0, 3)
+ ROOT_QUAT_SLICE = slice(3, 7)
+-DOF_POS_SLICE = slice(7, REFERENCE_QPOS_DIM)
++DOF_POS_SLICE = slice(7, None)
++SUPPORTED_DOF_DIMS = tuple(
++    schema.dof_pos_dim for schema in ROBOT_SCHEMAS.values()
++)
++SUPPORTED_QPOS_DIMS = tuple(
++    schema.qpos_dim for schema in ROBOT_SCHEMAS.values()
++)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -57,11 +63,15 @@ def pack_reference_qpos(
+         raise ValueError(
+             f"root_quat_wxyz must match root_pos and end in 4, got {root_quat_wxyz.shape}"
+         )
+-    if dof_pos.shape != (*leading, REFERENCE_DOF_DIM):
++    if (
++        dof_pos.ndim != root_pos.ndim
++        or dof_pos.shape[:-1] != leading
++        or dof_pos.shape[-1] not in SUPPORTED_DOF_DIMS
++    ):
+         raise ValueError(
+-            f"dof_pos must match root_pos and end in {REFERENCE_DOF_DIM}, got {dof_pos.shape}"
++            f"dof_pos must match root_pos and end in one of {SUPPORTED_DOF_DIMS}, got {dof_pos.shape}"
+         )
+-    result = np.empty((*leading, REFERENCE_QPOS_DIM), dtype=np.float32)
++    result = np.empty((*leading, 7 + dof_pos.shape[-1]), dtype=np.float32)
+     result[..., ROOT_POS_SLICE] = root_pos
+     result[..., ROOT_QUAT_SLICE] = root_quat_wxyz
+     result[..., DOF_POS_SLICE] = dof_pos
+@@ -168,8 +178,9 @@ def _reference_dof_velocity_kernel(
+     dof_vel: wp.array3d(dtype=float),
+ ):
+     index = wp.tid()
+-    dof = index % REFERENCE_DOF_DIM
+-    frame_batch = index // REFERENCE_DOF_DIM
++    dof_count = dof_vel.shape[2]
++    dof = index % dof_count
++    frame_batch = index // dof_count
+     batch = frame_batch // sequence_length
+     frame = frame_batch - batch * sequence_length
+ 
+@@ -186,9 +197,9 @@ def _reference_dof_velocity_kernel(
+ 
+ 
+ def _validate_qpos_shape(shape: tuple[int, ...]) -> None:
+-    if len(shape) != 3 or shape[-1] != REFERENCE_QPOS_DIM:
++    if len(shape) != 3 or shape[-1] not in SUPPORTED_QPOS_DIMS:
+         raise ValueError(
+-            f"reference_qpos must be [B,T,{REFERENCE_QPOS_DIM}], got {shape}"
++            f"reference_qpos must be [B,T,D] with D in {SUPPORTED_QPOS_DIMS}, got {shape}"
+         )
+     if shape[1] <= 0:
+         raise ValueError(
+@@ -219,7 +230,8 @@ def derive_reference_kinematics_numpy(
+         qpos = qpos[None]
+     qpos = np.ascontiguousarray(qpos)
+     _validate_qpos_shape(qpos.shape)
+-    batch, frames, _ = qpos.shape
++    batch, frames, qpos_dim = qpos.shape
++    dof_count = qpos_dim - 7
+     if sample_time is None:
+         times = _uniform_sample_times_numpy(batch, frames, fps)
+     else:
+@@ -234,9 +246,7 @@ def derive_reference_kinematics_numpy(
+ 
+     qpos_wp = wp.from_numpy(qpos, dtype=wp.float32, device=device)
+     times_wp = wp.from_numpy(times, dtype=wp.float32, device=device)
+-    output_shapes = [(batch, frames, REFERENCE_DOF_DIM)] + [
+-        (batch, frames, 3)
+-    ] * 5
++    output_shapes = [(batch, frames, dof_count)] + [(batch, frames, 3)] * 5
+     outputs = [
+         wp.empty(shape, dtype=wp.float32, device=device)
+         for shape in output_shapes
+@@ -249,7 +259,7 @@ def derive_reference_kinematics_numpy(
+     )
+     wp.launch(
+         _reference_dof_velocity_kernel,
+-        dim=batch * frames * REFERENCE_DOF_DIM,
++        dim=batch * frames * dof_count,
+         inputs=[qpos_wp, times_wp, frames, outputs[0]],
+         device=device,
+     )
+@@ -276,7 +286,8 @@ def derive_reference_kinematics_torch(
+     if qpos.dtype != torch.float32 or not qpos.is_contiguous():
+         qpos = qpos.to(dtype=torch.float32).contiguous()
+     _validate_qpos_shape(tuple(qpos.shape))
+-    batch, frames, _ = qpos.shape
++    batch, frames, qpos_dim = qpos.shape
++    dof_count = qpos_dim - 7
+     if sample_time is None:
+         one = torch.arange(
+             frames, dtype=torch.float32, device=qpos.device
+@@ -293,7 +304,7 @@ def derive_reference_kinematics_torch(
+             )
+ 
+     outputs = [
+-        torch.empty((batch, frames, REFERENCE_DOF_DIM), device=qpos.device),
++        torch.empty((batch, frames, dof_count), device=qpos.device),
+         *[
+             torch.empty((batch, frames, 3), device=qpos.device)
+             for _ in range(5)
+@@ -311,7 +322,7 @@ def derive_reference_kinematics_torch(
+     )
+     wp.launch(
+         _reference_dof_velocity_kernel,
+-        dim=batch * frames * REFERENCE_DOF_DIM,
++        dim=batch * frames * dof_count,
+         inputs=[qpos_wp, times_wp, frames, output_wp[0]],
+         device=device,
+     )
+@@ -331,7 +342,8 @@ def derive_reference_kinematics_warp(
+ 
+     wp.init()
+     _validate_qpos_shape(tuple(qpos.shape))
+-    batch, frames, _ = qpos.shape
++    batch, frames, qpos_dim = qpos.shape
++    dof_count = qpos_dim - 7
+     if tuple(sample_time.shape) != (batch, frames):
+         raise ValueError(
+             f"sample_time must have shape {(batch, frames)}, got {sample_time.shape}"
+@@ -340,7 +352,7 @@ def derive_reference_kinematics_warp(
+     if outputs is None:
+         outputs = ReferenceKinematics(
+             dof_vel=wp.empty(
+-                (batch, frames, REFERENCE_DOF_DIM),
++                (batch, frames, dof_count),
+                 dtype=wp.float32,
+                 device=launch_device,
+             ),
+@@ -360,6 +372,10 @@ def derive_reference_kinematics_warp(
+                 (batch, frames, 3), dtype=wp.float32, device=launch_device
+             ),
+         )
++    if tuple(outputs.dof_vel.shape) != (batch, frames, dof_count):
++        raise ValueError(
++            "Reference velocity output has the wrong robot joint width"
++        )
+     wp.launch(
+         _reference_root_kinematics_kernel,
+         dim=batch * frames,
+@@ -377,7 +393,7 @@ def derive_reference_kinematics_warp(
+     )
+     wp.launch(
+         _reference_dof_velocity_kernel,
+-        dim=batch * frames * REFERENCE_DOF_DIM,
++        dim=batch * frames * dof_count,
+         inputs=[qpos, sample_time, frames, outputs.dof_vel],
+         device=launch_device,
+     )
+diff --git a/holomotion/src/training/h5_dataloader.py b/holomotion/src/training/h5_dataloader.py
+index dafd4bf..ea8ff3b 100644
+--- a/holomotion/src/training/h5_dataloader.py
++++ b/holomotion/src/training/h5_dataloader.py
+@@ -1028,8 +1028,10 @@ class ClipBatch:
+ 
+     Attributes:
+         tensors: Mapping from tensor name to tensor with shape
+-            ``[batch_size, max_frame_length, ...]`` placed on the staging
+-            device.
++            ``[physical_rows, max_frame_length, ...]`` on the staging device.
++            Normally physical rows equal logical clips. Optional lossless
++            deduplication stores identical windows once and maps logical clips
++            through ``logical_to_physical``; metadata retains every sample.
+         lengths: Valid frame counts per clip ``[batch_size]``.
+         motion_keys: List of motion keys corresponding to each clip.
+         max_frame_length: Fixed length configured for the cache.
+@@ -1041,6 +1043,7 @@ class ClipBatch:
+     raw_motion_keys: List[str]
+     window_indices: Tensor
+     max_frame_length: int
++    logical_to_physical: Optional[Tensor] = None
+ 
+     @staticmethod
+     def collate_fn(samples: List[MotionClipSample]) -> "ClipBatch":
+@@ -1660,6 +1663,7 @@ def _cache_collate_fn(
+     mode: str,
+     batch_size: int,
+     excluded_tensor_names: Optional[Sequence[str]] = None,
++    deduplicate_windows: bool = False,
+ ) -> ClipBatch:
+     """Collate function for motion cache DataLoader (supports validation padding)."""
+     if excluded_tensor_names:
+@@ -1674,10 +1678,61 @@ def _cache_collate_fn(
+         padded = list(samples)
+         for i in idx.tolist():
+             padded.append(samples[i])
+-        return ClipBatch.collate_fn(padded)
++        samples = padded
++    if deduplicate_windows:
++        return _collate_unique_windows(samples)
+     return ClipBatch.collate_fn(samples)
+ 
+ 
++def _collate_unique_windows(samples: List[MotionClipSample]) -> ClipBatch:
++    """Compress storage only; preserve sample multiplicity and exact bytes.
++
++    Window identity narrows comparisons, but is not sufficient: an augmented
++    or otherwise changed sample must retain its own physical row. Bytewise
++    comparisons also preserve signed zeros and NaN payloads.
++    """
++    unique: List[MotionClipSample] = []
++    candidates: Dict[tuple, List[int]] = {}
++    mapping = []
++    for sample in samples:
++        key = (
++            sample.window_index,
++            sample.motion_key,
++            sample.raw_motion_key,
++            sample.length,
++        )
++        row = None
++        for candidate in candidates.get(key, []):
++            other = unique[candidate]
++            if sample.tensors.keys() != other.tensors.keys():
++                continue
++            if all(
++                value.shape == other.tensors[name].shape
++                and value.dtype == other.tensors[name].dtype
++                and torch.equal(
++                    value.contiguous().view(torch.uint8),
++                    other.tensors[name].contiguous().view(torch.uint8),
++                )
++                for name, value in sample.tensors.items()
++            ):
++                row = candidate
++                break
++        if row is None:
++            row = len(unique)
++            unique.append(sample)
++            candidates.setdefault(key, []).append(row)
++        mapping.append(row)
++    batch = ClipBatch.collate_fn(unique)
++    batch.lengths = torch.tensor([s.length for s in samples], dtype=torch.long)
++    batch.motion_keys = [s.motion_key for s in samples]
++    batch.raw_motion_keys = [s.raw_motion_key for s in samples]
++    batch.window_indices = torch.tensor(
++        [s.window_index for s in samples], dtype=torch.long
++    )
++    batch.logical_to_physical = torch.tensor(mapping, dtype=torch.long)
++    return batch
++
++
+ class InfiniteDistributedSampler(DistributedSampler):
+     """Distributed sampler that yields an infinite stream by cycling epochs."""
+ 
+@@ -2644,6 +2699,8 @@ class MotionClipBatchCache:
+         batch_progress_bar: bool = False,
+         seed: Optional[int] = None,
+         loader_timeout: float = 0.0,
++        defer_priming: bool = False,
++        deduplicate_windows: bool = False,
+     ) -> None:
+         if batch_size <= 0:
+             raise ValueError("batch_size must be positive")
+@@ -2668,6 +2725,7 @@ class MotionClipBatchCache:
+         self._excluded_tensor_names: Tuple[str, ...] = tuple(
+             str(name) for name in (excluded_tensor_names or ())
+         )
++        self._deduplicate_windows = bool(deduplicate_windows)
+ 
+         # If enabled, keep the prefetched batch on CPU (FK on CPU) and stage to GPU
+         # only during cache swapping (advance).
+@@ -2742,7 +2800,11 @@ class MotionClipBatchCache:
+             and self._stage_device.type == "cuda"
+         ):
+             self._copy_stream = torch.cuda.Stream(device=self._stage_device)
+-        self._prime_buffers()
++        # Nonuniform samplers are configured immediately after construction.
++        # Avoid starting uniform workers, filling unused caches and tearing
++        # those workers down merely to enable the intended sampler.
++        if not defer_priming:
++            self._prime_buffers()
+ 
+     @property
+     def current_batch(self) -> ClipBatch:
+@@ -3440,6 +3502,8 @@ class MotionClipBatchCache:
+             n_future_frames=n_future_frames,
+         )
+         tensor = batch.tensors[tensor_name]
++        if batch.logical_to_physical is not None:
++            selected_clips = batch.logical_to_physical[selected_clips]
+         return tensor[selected_clips[:, None], gather_timesteps, ...]
+ 
+     def gather_tensor_offsets(
+@@ -3486,6 +3550,8 @@ class MotionClipBatchCache:
+         safe = torch.minimum(
+             requested.clamp(min=0), (lengths - 1).clamp(min=0)[:, None]
+         )
++        if batch.logical_to_physical is not None:
++            selected = batch.logical_to_physical[selected]
+         values = batch.tensors[tensor_name][selected[:, None], safe, ...]
+         return values, valid
+ 
+@@ -3636,6 +3702,13 @@ class MotionClipBatchCache:
+             ),
+             window_indices=window_indices,
+             max_frame_length=batch.max_frame_length,
++            logical_to_physical=(
++                batch.logical_to_physical.to(
++                    self._stage_device, non_blocking=non_blocking
++                )
++                if batch.logical_to_physical is not None
++                else None
++            ),
+         )
+         return staged
+ 
+@@ -3683,6 +3756,13 @@ class MotionClipBatchCache:
+                 window_indices = batch.window_indices.to(
+                     self._stage_device, non_blocking=True
+                 )
++                logical_to_physical = (
++                    batch.logical_to_physical.to(
++                        self._stage_device, non_blocking=True
++                    )
++                    if batch.logical_to_physical is not None
++                    else None
++                )
+             if record_event:
+                 ev = torch.cuda.Event()
+                 ev.record(self._copy_stream)
+@@ -3697,6 +3777,13 @@ class MotionClipBatchCache:
+             window_indices = batch.window_indices.to(
+                 self._stage_device, non_blocking=True
+             )
++            logical_to_physical = (
++                batch.logical_to_physical.to(
++                    self._stage_device, non_blocking=True
++                )
++                if batch.logical_to_physical is not None
++                else None
++            )
+ 
+         return ClipBatch(
+             tensors=tensors,
+@@ -3707,6 +3794,7 @@ class MotionClipBatchCache:
+             ),
+             window_indices=window_indices,
+             max_frame_length=batch.max_frame_length,
++            logical_to_physical=logical_to_physical,
+         )
+ 
+     def _build_iterator(
+@@ -3824,6 +3912,7 @@ class MotionClipBatchCache:
+             mode=self._mode,
+             batch_size=self._batch_size,
+             excluded_tensor_names=self._excluded_tensor_names,
++            deduplicate_windows=self._deduplicate_windows,
+         )
+ 
+         mp_ctx = None
+diff --git a/holomotion/src/utils/config.py b/holomotion/src/utils/config.py
+index 103f3a3..7285182 100755
+--- a/holomotion/src/utils/config.py
++++ b/holomotion/src/utils/config.py
+@@ -45,22 +45,20 @@ def setup_hydra_resolvers():
+     - `len`: Returns the length of a list or string.
+     - `sum_list`: Sums a list of numbers.
+     """
+-    try:
+-        OmegaConf.register_new_resolver("eval", eval)
+-        OmegaConf.register_new_resolver(
+-            "if", lambda pred, a, b: a if pred else b
+-        )
+-        OmegaConf.register_new_resolver(
+-            "eq", lambda x, y: x.lower() == y.lower()
+-        )
+-        OmegaConf.register_new_resolver("sqrt", lambda x: math.sqrt(float(x)))
+-        OmegaConf.register_new_resolver("sum", lambda x: sum(x))
+-        OmegaConf.register_new_resolver("ceil", lambda x: math.ceil(x))
+-        OmegaConf.register_new_resolver("int", lambda x: int(x))
+-        OmegaConf.register_new_resolver("len", lambda x: len(x))
+-        OmegaConf.register_new_resolver("sum_list", lambda lst: sum(lst))
+-    except Exception as e:
+-        logger.warning(f"Warning: Some resolvers already registered: {e}")
++    resolvers = {
++        "eval": eval,
++        "if": lambda pred, a, b: a if pred else b,
++        "eq": lambda x, y: x.lower() == y.lower(),
++        "sqrt": lambda x: math.sqrt(float(x)),
++        "sum": lambda x: sum(x),
++        "ceil": lambda x: math.ceil(x),
++        "int": lambda x: int(x),
++        "len": lambda x: len(x),
++        "sum_list": lambda values: sum(values),
++    }
++    for name, resolver in resolvers.items():
++        if not OmegaConf.has_resolver(name):
++            OmegaConf.register_new_resolver(name, resolver)
+ 
+ 
+ def compile_config(
+diff --git a/holoretarget/__init__.py b/holoretarget/__init__.py
+index e23f336..ca300a2 100644
+--- a/holoretarget/__init__.py
++++ b/holoretarget/__init__.py
+@@ -2,7 +2,13 @@
+ 
+ from .config import DEFAULT_CONFIG, HoloRetargetConfig, default_asset_root
+ from .online import HoloRetargeter
+-from .schema import DOF_POS_DIM, QPOS_DIM, UNITREE_G1_29DOF_NAMES
++from .schema import (
++    DOF_POS_DIM,
++    QPOS_DIM,
++    UNITREE_G1_29DOF_NAMES,
++    UNITREE_H1_2_27DOF_NAMES,
++    get_robot_schema,
++)
+ 
+ __all__ = [
+     "DEFAULT_CONFIG",
+@@ -11,5 +17,7 @@ __all__ = [
+     "HoloRetargeter",
+     "QPOS_DIM",
+     "UNITREE_G1_29DOF_NAMES",
++    "UNITREE_H1_2_27DOF_NAMES",
++    "get_robot_schema",
+     "default_asset_root",
+ ]
+diff --git a/holoretarget/schema.py b/holoretarget/schema.py
+index 9d6a714..cd521e4 100644
+--- a/holoretarget/schema.py
++++ b/holoretarget/schema.py
+@@ -2,6 +2,8 @@
+ 
+ from __future__ import annotations
+ 
++from dataclasses import dataclass
++
+ 
+ ROOT_POS_DIM = 3
+ ROOT_QUAT_DIM = 4
+@@ -45,10 +47,91 @@ if len(UNITREE_G1_29DOF_NAMES) != DOF_POS_DIM:
+         "HoloRetarget DoF schema must contain exactly 29 joints"
+     )
+ 
++
++UNITREE_H1_2_27DOF_NAMES = (
++    "left_hip_yaw_joint",
++    "left_hip_pitch_joint",
++    "left_hip_roll_joint",
++    "left_knee_joint",
++    "left_ankle_pitch_joint",
++    "left_ankle_roll_joint",
++    "right_hip_yaw_joint",
++    "right_hip_pitch_joint",
++    "right_hip_roll_joint",
++    "right_knee_joint",
++    "right_ankle_pitch_joint",
++    "right_ankle_roll_joint",
++    "torso_joint",
++    "left_shoulder_pitch_joint",
++    "left_shoulder_roll_joint",
++    "left_shoulder_yaw_joint",
++    "left_elbow_joint",
++    "left_wrist_roll_joint",
++    "left_wrist_pitch_joint",
++    "left_wrist_yaw_joint",
++    "right_shoulder_pitch_joint",
++    "right_shoulder_roll_joint",
++    "right_shoulder_yaw_joint",
++    "right_elbow_joint",
++    "right_wrist_roll_joint",
++    "right_wrist_pitch_joint",
++    "right_wrist_yaw_joint",
++)
++
++
++@dataclass(frozen=True)
++class RobotSchema:
++    """Named joints and runtime assets for one supported embodiment."""
++
++    robot: str
++    dof_names: tuple[str, ...]
++    target_config_suffix: str
++    mjcf_file: str
++
++    @property
++    def dof_pos_dim(self) -> int:
++        return len(self.dof_names)
++
++    @property
++    def qpos_dim(self) -> int:
++        return ROOT_POS_DIM + ROOT_QUAT_DIM + self.dof_pos_dim
++
++
++ROBOT_SCHEMAS = {
++    "unitree_g1": RobotSchema(
++        "unitree_g1",
++        UNITREE_G1_29DOF_NAMES,
++        "g1",
++        "unitree_g1/g1_mocap_29dof.xml",
++    ),
++    "unitree_h1_2": RobotSchema(
++        "unitree_h1_2",
++        UNITREE_H1_2_27DOF_NAMES,
++        "h1_2",
++        "unitree_h1_2/h1_2_handless.xml",
++    ),
++}
++
++
++def get_robot_schema(robot: str = "unitree_g1") -> RobotSchema:
++    """Resolve a robot explicitly; legacy dimension constants remain G1-only."""
++
++    try:
++        return ROBOT_SCHEMAS[robot]
++    except KeyError as exc:
++        raise ValueError(
++            f"Unsupported robot {robot!r}; choose from {tuple(ROBOT_SCHEMAS)}"
++        ) from exc
++
++
+ __all__ = [
+     "DOF_POS_DIM",
+     "QPOS_DIM",
+     "ROOT_POS_DIM",
+     "ROOT_QUAT_DIM",
+     "UNITREE_G1_29DOF_NAMES",
++    "UNITREE_H1_2_27DOF_NAMES",
++    "RobotSchema",
++    "ROBOT_SCHEMAS",
++    "get_robot_schema",
+ ]
+diff --git a/holomotion/src/motion_tracking/joint_limits.py b/holomotion/src/motion_tracking/joint_limits.py
+new file mode 100644
+index 0000000..bef312b
+--- /dev/null
++++ b/holomotion/src/motion_tracking/joint_limits.py
+@@ -0,0 +1,31 @@
++"""Joint-limit contract shared by reference preparation and Isaac setup."""
++
++import math
++
++import numpy as np
++
++
++def soft_joint_pos_limit_factor(robot_config):
++    """Preserve the historical 0.9 margin unless a robot selects another one."""
++    factor = float(robot_config.get("soft_joint_pos_limit_factor", 0.9))
++    if not math.isfinite(factor) or not 0 < factor <= 1:
++        raise ValueError("soft_joint_pos_limit_factor must be in (0, 1]")
++    return factor
++
++
++def soft_joint_position_limits(hard_limits, factor):
++    """Match Isaac Lab's symmetric shrink about each hard interval's center."""
++    limits = np.asarray(hard_limits, dtype=np.float64)
++    factor = soft_joint_pos_limit_factor(
++        {"soft_joint_pos_limit_factor": factor}
++    )
++    if (
++        limits.ndim != 2
++        or limits.shape[1] != 2
++        or not np.isfinite(limits).all()
++        or np.any(limits[:, 0] >= limits[:, 1])
++    ):
++        raise ValueError("Expected finite, increasing [joints, 2] hard limits")
++    center = limits.mean(axis=1)
++    radius = (limits[:, 1] - limits[:, 0]) * factor / 2
++    return np.column_stack((center - radius, center + radius))
+diff --git a/holoretarget/assets/unitree_h1_2/LICENSE b/holoretarget/assets/unitree_h1_2/LICENSE
+new file mode 100644
+index 0000000..6dfdada
+--- /dev/null
++++ b/holoretarget/assets/unitree_h1_2/LICENSE
+@@ -0,0 +1,29 @@
++BSD 3-Clause License
++
++Copyright (c) 2016-2022 HangZhou YuShu TECHNOLOGY CO.,LTD. ("Unitree Robotics")
++All rights reserved.
++
++Redistribution and use in source and binary forms, with or without
++modification, are permitted provided that the following conditions are met:
++
++* Redistributions of source code must retain the above copyright notice, this
++  list of conditions and the following disclaimer.
++
++* Redistributions in binary form must reproduce the above copyright notice,
++  this list of conditions and the following disclaimer in the documentation
++  and/or other materials provided with the distribution.
++
++* Neither the name of the copyright holder nor the names of its
++  contributors may be used to endorse or promote products derived from
++  this software without specific prior written permission.
++
++THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+\ No newline at end of file
+diff --git a/holoretarget/assets/unitree_h1_2/checksums.sha256 b/holoretarget/assets/unitree_h1_2/checksums.sha256
+new file mode 100644
+index 0000000..2880d93
+--- /dev/null
++++ b/holoretarget/assets/unitree_h1_2/checksums.sha256
+@@ -0,0 +1,30 @@
++a5ce04f41d8f9cb64d4d99eb44272b4c09214622731bc01e80a88603fda046c9  h1_2_handless.xml
++b96283b3e5153762634c735bdc7c8feafd1a6e3e102470411611c4ec799a4a93  h1_2_handless.urdf
++24afc967dfcc867632d756dedff7aa78157c8fdb756a85a3f2a24dde5e5e1d34  meshes/left_ankle_pitch_link.STL
++d27424a8eab6e4aa469bce2bdcdd349892a855913f388b7908fdac121a58b7eb  meshes/left_ankle_roll_link.STL
++e4b22883f24bff1f2f6c259dd4ff44b8e00504e2b2dc6b2993021cc7985d81f3  meshes/left_elbow_link.STL
++76c2f4824fb656da98f0b26c7f39f39fb0f52fbfe381bfc8bad13673d4688b92  meshes/left_hip_pitch_link.STL
++51aa6f60d69c6dc5fa7adc60ba4927b6215820dd635b8add09e4b9faf8037bfb  meshes/left_hip_roll_link.STL
++02d63215d895626a21eb7a1742699569441dcdb2c7c5f714726b365158dd3cbc  meshes/left_hip_yaw_link.STL
++3da90b2f6ff1d5df395ab4cd6955fd29bc2d713107c0e05405c983f0c6ac8689  meshes/left_knee_link.STL
++c4193b4640d0c1812d91806547a2473f111e6af9f4bb036fcfd98dedace4d755  meshes/left_shoulder_pitch_link.STL
++598d50298bbf041202ace731e5dc892e3ef179cb1068cb95861161cf63db6f1b  meshes/left_shoulder_roll_link.STL
++3e760b25bd805395132adeffb7916ad43b07e4e5caaf3a7f732987e19dd9d767  meshes/left_shoulder_yaw_link.STL
++b7bb3eaf1213e27d3ee7d4193a0f0974823ae61c821ff1ec34459d65b7e39583  meshes/left_wrist_pitch_link.STL
++a9e5f7c5214f584a91543d0ddfac50331ac8d6316c133140cd1d2397ae23ec50  meshes/left_wrist_roll_link.STL
++ef9635c847ca7cd61aeaed86ad599935b648fb6f8688867c0448917b1811511b  meshes/logo_link.STL
++dc2cbbeb07d3b63bce9fedeb8cf5252609dca1e89380734d22d5b3c8ded2f15c  meshes/pelvis.STL
++24afc967dfcc867632d756dedff7aa78157c8fdb756a85a3f2a24dde5e5e1d34  meshes/right_ankle_pitch_link.STL
++d27424a8eab6e4aa469bce2bdcdd349892a855913f388b7908fdac121a58b7eb  meshes/right_ankle_roll_link.STL
++92a70241128492294eeb26189697335d11a3535c361c461bafb6a190dda6e4a0  meshes/right_elbow_link.STL
++62083be6d39df68a4899787a314664a6a4f018c6892da9d2aace0ff9d4dede51  meshes/right_hip_pitch_link.STL
++1d679aad297f168531ece085b56980c0f6c1820f9992e849ff2bbd40506c05f0  meshes/right_hip_roll_link.STL
++9a88980120a954339419747e44f81662b943288bffd31bdac9b96fca9c8aaf50  meshes/right_hip_yaw_link.STL
++3da90b2f6ff1d5df395ab4cd6955fd29bc2d713107c0e05405c983f0c6ac8689  meshes/right_knee_link.STL
++e3c2e433a8f8706217e68d677cc62b0c7f605ce43d516713be94a285a0124cdc  meshes/right_shoulder_pitch_link.STL
++5cd93c255c14f16b6265131c5beaa015fc3e00a6cf80041a0be44d3ec55b8d9c  meshes/right_shoulder_roll_link.STL
++547b3c72bfbded71c974c34d128b93b491c36a3af780afff6c3a3684277688cb  meshes/right_shoulder_yaw_link.STL
++11624373f44c3ac8fcccd09abbb2f5eb9490413a41fb0a9f3de71a01509c05ec  meshes/right_wrist_pitch_link.STL
++d06e2e62f80ceef841a88055da884fade9235f21b66e272fc51331367a5ea174  meshes/right_wrist_roll_link.STL
++cff9af548d3997aa44167864115ad0564e6e4f8f42dbcad114f1c88029faf0e2  meshes/torso_link.STL
++a8bf30a2ab2358e0b023de02436d1ab94de959a169c88a2cf0e4bfaacde7c7b3  meshes/wrist_yaw_link.STL
+diff --git a/holoretarget/assets/unitree_h1_2/fetch_meshes.py b/holoretarget/assets/unitree_h1_2/fetch_meshes.py
+new file mode 100644
+index 0000000..1b8ca86
+--- /dev/null
++++ b/holoretarget/assets/unitree_h1_2/fetch_meshes.py
+@@ -0,0 +1,44 @@
++"""Verify pinned H1-2 assets; optionally download missing official meshes."""
++
++import argparse
++import hashlib
++import urllib.request
++from pathlib import Path
++
++
++REVISION = "1ab5f1e22adeeef39b3a2171b56f99ccd9c0f149"
++BASE_URL = f"https://raw.githubusercontent.com/unitreerobotics/unitree_ros/{REVISION}/robots/h1_2_description"
++
++
++def verify_assets(*, download=False):
++    directory = Path(__file__).resolve().parent
++    checked = 0
++    for line in (directory / "checksums.sha256").read_text().splitlines():
++        expected, name = line.split(maxsplit=1)
++        path = directory / name
++        if not path.exists() and download and name.startswith("meshes/"):
++            with urllib.request.urlopen(
++                f"{BASE_URL}/{name}", timeout=120
++            ) as response:
++                content = response.read()
++            if hashlib.sha256(content).hexdigest() != expected:
++                raise ValueError(f"Upstream checksum mismatch: {name}")
++            path.parent.mkdir(parents=True, exist_ok=True)
++            path.write_bytes(content)
++        if not path.exists():
++            raise FileNotFoundError(
++                f"Missing {name}; rerun with --download for official meshes"
++            )
++        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
++            raise ValueError(
++                f"Checksum mismatch: {name}; existing files are never overwritten"
++            )
++        checked += 1
++    return checked
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--download", action="store_true")
++    args = parser.parse_args()
++    print(f"Verified {verify_assets(download=args.download)} H1-2 assets")
+diff --git a/holoretarget/assets/unitree_h1_2/h1_2_handless.urdf b/holoretarget/assets/unitree_h1_2/h1_2_handless.urdf
+new file mode 100644
+index 0000000..6285164
+--- /dev/null
++++ b/holoretarget/assets/unitree_h1_2/h1_2_handless.urdf
+@@ -0,0 +1,794 @@
++<robot name="h1_2_handless">
++  <mujoco>
++    <compiler meshdir="meshes" discardvisual="false" />
++  </mujoco>
++  <link name="pelvis">
++    <inertial>
++      <origin xyz="-0.0004 3.7E-05 -0.046864" rpy="0 0 0" />
++      <mass value="5.983" />
++      <inertia ixx="49168.411E-06" ixy="-19.869E-06" ixz="-48.460E-06" iyy="9025.844E-06" iyz="3.431E-06" izz="53155.891E-06" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/pelvis.STL" />
++      </geometry>
++      <material name="h1_2_material_0">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <sphere radius="0.05" />
++      </geometry>
++    </collision>
++  </link>
++  <link name="left_hip_yaw_link">
++    <inertial>
++      <origin xyz="0 -0.026197 0.006647" rpy="0 0 0" />
++      <mass value="2.829" />
++      <inertia ixx="4553.605E-06" ixy="0.005E-06" ixz="0.817E-06" iyy="5688.730E-06" iyz="-345.157E-06" izz="3548.907E-06" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_hip_yaw_link.STL" />
++      </geometry>
++      <material name="h1_2_material_1">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0.02 0 0" rpy="0 1.5707963267948966192313216916398 0" />
++      <geometry>
++        <cylinder radius="0.01" length="0.02" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_hip_yaw_joint" type="revolute">
++    <origin xyz="0 0.0875 -0.1632" rpy="0 0 0" />
++    <parent link="pelvis" />
++    <child link="left_hip_yaw_link" />
++    <axis xyz="0 0 1" />
++    <limit lower="-0.43" upper="0.43" effort="200" velocity="23" />
++  </joint>
++  <link name="left_hip_pitch_link">
++    <inertial>
++      <origin xyz="-0.00781 -0.004724 -0.000063" rpy="0 0 0" />
++      <mass value="2.920" />
++      <inertia ixx="5594.7E-06" ixy="143.308E-06" ixz="-11.847E-06" iyy="3862.581E-06" iyz="-9.607E-06" izz="4450.563E-06" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_hip_pitch_link.STL" />
++      </geometry>
++      <material name="h1_2_material_2">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 -0.2" rpy="0 0 0" />
++      <geometry>
++        <cylinder radius="0.02" length="0.2" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_hip_pitch_joint" type="revolute">
++    <origin xyz="0 0.0755 0" rpy="0 0 0" />
++    <parent link="left_hip_yaw_link" />
++    <child link="left_hip_pitch_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-3.14" upper="2.5" effort="200" velocity="23" />
++  </joint>
++  <link name="left_hip_roll_link">
++    <inertial>
++      <origin xyz="0.004171 -0.008576 -0.194509" rpy="0 0 0" />
++      <mass value="4.962" />
++      <inertia ixx="46305.869E-06" ixy="-322.626E-06" ixz="-1199.703E-06" iyy="47955.402E-06" iyz="288.147E-06" izz="8914.518E-06" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_hip_roll_link.STL" />
++      </geometry>
++      <material name="h1_2_material_3">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0.06 0" rpy="1.5707963267948966192313216916398 0 0" />
++      <geometry>
++        <cylinder radius="0.02" length="0.01" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_hip_roll_joint" type="revolute">
++    <origin xyz="0 0 0" rpy="0 0 0" />
++    <parent link="left_hip_pitch_link" />
++    <child link="left_hip_roll_link" />
++    <axis xyz="1 0 0" />
++    <limit lower="-0.43" upper="3.14" effort="200" velocity="23" />
++  </joint>
++  <link name="left_knee_link">
++    <inertial>
++      <origin xyz="0.000179 0.000121 -0.168936" rpy="0 0 0" />
++      <mass value="3.839" />
++      <inertia ixx="39002.363e-6" ixy="-72.364e-6" ixz="-794.506e-6" iyy="39042.376e-6" iyz="-18.663e-6" izz="5029.829e-6" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_knee_link.STL" />
++      </geometry>
++      <material name="h1_2_material_4">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 -0.2" rpy="0 0 0" />
++      <geometry>
++        <cylinder radius="0.02" length="0.2" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_knee_joint" type="revolute">
++    <origin xyz="0 0 -0.4" rpy="0 0 0" />
++    <parent link="left_hip_roll_link" />
++    <child link="left_knee_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-0.12" upper="2.19" effort="300" velocity="14" />
++  </joint>
++  <link name="left_ankle_pitch_link">
++    <inertial>
++      <origin xyz="-0.000294 0 -0.010794" rpy="0 0 0" />
++      <mass value="0.102" />
++      <inertia ixx="0.000023944" ixy="0" ixz="0.000000121" iyy="0.000021837" iyz="0" izz="0.000013414" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_ankle_pitch_link.STL" />
++      </geometry>
++      <material name="h1_2_material_5">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_ankle_pitch_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_ankle_pitch_joint" type="revolute">
++    <origin xyz="0 0 -0.4" rpy="0 0 0" />
++    <parent link="left_knee_link" />
++    <child link="left_ankle_pitch_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-0.897334" upper="0.523598" effort="60" velocity="9" />
++  </joint>
++  <link name="left_ankle_roll_link">
++    <inertial>
++      <origin xyz="0.029589 0 -0.015973" rpy="0 0 0" />
++      <mass value="0.747" />
++      <inertia ixx="648.830e-6" ixy="0" ixz="158.380e-6" iyy="3435.339e-6" iyz="0" izz="3583.259e-6" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_ankle_roll_link.STL" />
++      </geometry>
++      <material name="h1_2_material_6">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_ankle_roll_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_ankle_roll_joint" type="revolute">
++    <origin xyz="0 0 -0.02" rpy="0 0 0" />
++    <parent link="left_ankle_pitch_link" />
++    <child link="left_ankle_roll_link" />
++    <axis xyz="1 0 0" />
++    <limit lower="-0.261799" upper="0.261799" effort="40" velocity="9" />
++  </joint>
++  <link name="right_hip_yaw_link">
++    <inertial>
++      <origin xyz="0 0.026197 0.006647" rpy="0 0 0" />
++      <mass value="2.829" />
++      <inertia ixx="4553.605E-06" ixy="-0.005E-06" ixz="0.817E-06" iyy="5688.730E-06" iyz="345.157E-06" izz="3548.907E-06" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_hip_yaw_link.STL" />
++      </geometry>
++      <material name="h1_2_material_7">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0.02 0 0" rpy="0 1.5707963267948966192313216916398 0" />
++      <geometry>
++        <cylinder radius="0.01" length="0.02" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_hip_yaw_joint" type="revolute">
++    <origin xyz="0 -0.0875 -0.1632" rpy="0 0 0" />
++    <parent link="pelvis" />
++    <child link="right_hip_yaw_link" />
++    <axis xyz="0 0 1" />
++    <limit lower="-0.43" upper="0.43" effort="200" velocity="23" />
++  </joint>
++  <link name="right_hip_pitch_link">
++    <inertial>
++      <origin xyz="-0.00781 0.004724 -0.000063" rpy="0 0 0" />
++      <mass value="2.920" />
++      <inertia ixx="5594.7E-06" ixy="-143.308E-06" ixz="-11.847E-06" iyy="3862.581E-06" iyz="9.607E-06" izz="4450.563E-06" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_hip_pitch_link.STL" />
++      </geometry>
++      <material name="h1_2_material_8">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 -0.2" rpy="0 0 0" />
++      <geometry>
++        <cylinder radius="0.02" length="0.2" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_hip_pitch_joint" type="revolute">
++    <origin xyz="0 -0.0755 0" rpy="0 0 0" />
++    <parent link="right_hip_yaw_link" />
++    <child link="right_hip_pitch_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-3.14" upper="2.5" effort="200" velocity="23" />
++  </joint>
++  <link name="right_hip_roll_link">
++    <inertial>
++      <origin xyz="0.004171 0.008576 -0.194509" rpy="0 0 0" />
++      <mass value="4.962" />
++      <inertia ixx="46305.869E-06" ixy="322.626E-06" ixz="-1199.703E-06" iyy="47955.402E-06" iyz="-288.147E-06" izz="8914.518E-06" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_hip_roll_link.STL" />
++      </geometry>
++      <material name="h1_2_material_9">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 -0.06 0" rpy="1.5707963267948966192313216916398 0 0" />
++      <geometry>
++        <cylinder radius="0.02" length="0.01" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_hip_roll_joint" type="revolute">
++    <origin xyz="0 0 0" rpy="0 0 0" />
++    <parent link="right_hip_pitch_link" />
++    <child link="right_hip_roll_link" />
++    <axis xyz="1 0 0" />
++    <limit lower="-3.14" upper="0.43" effort="200" velocity="23" />
++  </joint>
++  <link name="right_knee_link">
++    <inertial>
++      <origin xyz="0.000179 -0.000121 -0.168936" rpy="0 0 0" />
++      <mass value="3.839" />
++      <inertia ixx="39002.363e-6" ixy="72.364e-6" ixz="-794.506e-6" iyy="39042.376e-6" iyz="18.663e-6" izz="5029.829e-6" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_knee_link.STL" />
++      </geometry>
++      <material name="h1_2_material_10">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 -0.2" rpy="0 0 0" />
++      <geometry>
++        <cylinder radius="0.02" length="0.2" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_knee_joint" type="revolute">
++    <origin xyz="0 0 -0.4" rpy="0 0 0" />
++    <parent link="right_hip_roll_link" />
++    <child link="right_knee_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-0.12" upper="2.19" effort="300" velocity="14" />
++  </joint>
++  <link name="right_ankle_pitch_link">
++    <inertial>
++      <origin xyz="-0.000294 0 -0.010794" rpy="0 0 0" />
++      <mass value="0.102" />
++      <inertia ixx="0.000023944" ixy="0" ixz="0.000000121" iyy="0.000021837" iyz="0" izz="0.000013414" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_ankle_pitch_link.STL" />
++      </geometry>
++      <material name="h1_2_material_11">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_ankle_pitch_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_ankle_pitch_joint" type="revolute">
++    <origin xyz="0 0 -0.4" rpy="0 0 0" />
++    <parent link="right_knee_link" />
++    <child link="right_ankle_pitch_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-0.897334" upper="0.523598" effort="60" velocity="9" />
++  </joint>
++  <link name="right_ankle_roll_link">
++    <inertial>
++      <origin xyz="0.029589 0 -0.015973" rpy="0 0 0" />
++      <mass value="0.747" />
++      <inertia ixx="648.830e-6" ixy="0" ixz="158.380e-6" iyy="3435.339e-6" iyz="0" izz="3583.259e-6" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_ankle_roll_link.STL" />
++      </geometry>
++      <material name="h1_2_material_12">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_ankle_roll_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_ankle_roll_joint" type="revolute">
++    <origin xyz="0 0 -0.02" rpy="0 0 0" />
++    <parent link="right_ankle_pitch_link" />
++    <child link="right_ankle_roll_link" />
++    <axis xyz="1 0 0" />
++    <limit lower="-0.261799" upper="0.261799" effort="40" velocity="9" />
++  </joint>
++  <link name="torso_link">
++    <inertial>
++      <origin xyz="0.000489 0.002797 0.20484" rpy="0 0 0" />
++      <mass value="17.789" />
++      <inertia ixx="0.4873" ixy="-0.00053763" ixz="0.0020276" iyy="0.40963" iyz="-0.00074582" izz="0.12785" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/torso_link.STL" />
++      </geometry>
++      <material name="h1_2_material_13">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0.15" rpy="0 0 0" />
++      <geometry>
++        <box size="0.08 0.16 0.1" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="torso_joint" type="revolute">
++    <origin xyz="0 0 0" rpy="0 0 0" />
++    <parent link="pelvis" />
++    <child link="torso_link" />
++    <axis xyz="0 0 1" />
++    <limit lower="-2.35" upper="2.35" effort="200" velocity="23" />
++  </joint>
++  <link name="left_shoulder_pitch_link">
++    <inertial>
++      <origin xyz="0.003053 0.06042 -0.0059" rpy="0 0 0" />
++      <mass value="1.327" />
++      <inertia ixx="0.00058661" ixy="-2.0157E-05" ixz="2.985E-06" iyy="0.0003989" iyz="2.238E-05" izz="0.00052936" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_shoulder_pitch_link.STL" />
++      </geometry>
++      <material name="h1_2_material_14">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_shoulder_pitch_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_shoulder_pitch_joint" type="revolute">
++    <origin xyz="0 0.14806 0.42333" rpy="0.2618 0 0" />
++    <parent link="torso_link" />
++    <child link="left_shoulder_pitch_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-3.14" upper="1.57" effort="40" velocity="9" />
++  </joint>
++  <link name="left_shoulder_roll_link">
++    <inertial>
++      <origin xyz="-0.030932 -1E-06 -0.10609" rpy="0 0 0" />
++      <mass value="1.393" />
++      <inertia ixx="0.0018408" ixy="3.98E-07" ixz="-0.00048324" iyy="0.001934638" iyz="1.61E-07" izz="0.000617733" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_shoulder_roll_link.STL" />
++      </geometry>
++      <material name="h1_2_material_15">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_shoulder_roll_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_shoulder_roll_joint" type="revolute">
++    <origin xyz="0.0342 0.061999 -0.0060011" rpy="-0.2618 0 0" />
++    <parent link="left_shoulder_pitch_link" />
++    <child link="left_shoulder_roll_link" />
++    <axis xyz="1 0 0" />
++    <limit lower="-0.38" upper="3.4" effort="40" velocity="9" />
++  </joint>
++  <link name="left_shoulder_yaw_link">
++    <inertial>
++      <origin xyz="0.004583 0.001128 -0.001128" rpy="0 0 0" />
++      <mass value="1.505" />
++      <inertia ixx="0.004199" ixy="-1.7786E-05" ixz="0.00018372" iyy="0.0043139" iyz="9.278E-05" izz="0.00065755" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_shoulder_yaw_link.STL" />
++      </geometry>
++      <material name="h1_2_material_16">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_shoulder_yaw_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_shoulder_yaw_joint" type="revolute">
++    <origin xyz="-0.0342 0 -0.1456" rpy="0 0 0" />
++    <parent link="left_shoulder_roll_link" />
++    <child link="left_shoulder_yaw_link" />
++    <axis xyz="0 0 1" />
++    <limit lower="-2.66" upper="3.01" effort="18" velocity="20" />
++  </joint>
++  <link name="left_elbow_link">
++    <inertial>
++      <origin xyz="0.077092 -0.028751 -0.009714 " rpy="0 0 0" />
++      <mass value="0.691" />
++      <inertia ixx="0.000318491" ixy="0.000224554" ixz="6.62076E-05" iyy="0.000861224" iyz="-2.3329E-05" izz="0.000897899" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_elbow_link.STL" />
++      </geometry>
++      <material name="h1_2_material_17">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_elbow_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_elbow_joint" type="revolute">
++    <origin xyz="0.006 0.0329 -0.182" rpy="0 0 0" />
++    <parent link="left_shoulder_yaw_link" />
++    <child link="left_elbow_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-0.95" upper="3.18" effort="18" velocity="20" />
++  </joint>
++  <link name="left_wrist_roll_link">
++    <inertial>
++      <origin xyz="0.035281 -0.002320 0.000337" rpy="0 0 0" />
++      <mass value="0.683" />
++      <inertia ixx="0.000313275" ixy="0.000016521" ixz="-0.000002501" iyy="0.000310412" iyz="0.000005435" izz="0.000345998" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_wrist_roll_link.STL" />
++      </geometry>
++      <material name="h1_2_material_18">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <geometry>
++        <mesh filename="meshes/left_wrist_roll_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_wrist_roll_joint" type="revolute">
++    <origin xyz="0.121 -0.0329 -0.011" rpy="0 0 0" />
++    <parent link="left_elbow_link" />
++    <child link="left_wrist_roll_link" />
++    <axis xyz="1 0 0" />
++    <limit lower="-3.01" upper="2.75" effort="19" velocity="31.4" />
++  </joint>
++  <link name="left_wrist_pitch_link">
++    <inertial>
++      <origin xyz="0.020395 0.000036 -0.002973" rpy="0 0 0" />
++      <mass value="0.484" />
++      <inertia ixx="0.000071364" ixy="0.000000308" ixz="0.000001485" iyy="0.000069915" iyz="-0.000000088" izz="0.000070702" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/left_wrist_pitch_link.STL" />
++      </geometry>
++      <material name="h1_2_material_19">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <geometry>
++        <mesh filename="meshes/left_wrist_pitch_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="left_wrist_pitch_joint" type="revolute">
++    <origin xyz="0.087 0 0" rpy="0 0 0" />
++    <parent link="left_wrist_roll_link" />
++    <child link="left_wrist_pitch_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-0.4625" upper="0.4625" effort="19" velocity="31.4" />
++  </joint>
++  <link name="left_wrist_yaw_link">
++    <inertial>
++      <origin xyz="0.027967 0.000096 0.000739" rpy="0 0 0" />
++      <mass value="0.124" />
++      <inertia ixx="137.3e-6" ixy="-0.171e-6" ixz="2.942e-6" iyy="169.998e-6" iyz="-0.025e-6" izz="84.808e-6" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/wrist_yaw_link.STL" />
++      </geometry>
++      <material name="h1_2_material_20">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++  </link>
++  <joint name="left_wrist_yaw_joint" type="revolute">
++    <origin xyz="0.020 0 0" rpy="0 0 0" />
++    <parent link="left_wrist_pitch_link" />
++    <child link="left_wrist_yaw_link" />
++    <axis xyz="0 0 1" />
++    <limit lower="-1.27" upper="1.27" effort="19" velocity="31.4" />
++  </joint>
++  <link name="right_shoulder_pitch_link">
++    <inertial>
++      <origin xyz="0.003053 -0.06042 -0.0059" rpy="0 0 0" />
++      <mass value="1.327" />
++      <inertia ixx="0.00058661" ixy="2.0157E-05" ixz="2.985E-06" iyy="0.0003989" iyz="-2.238E-05" izz="0.00052936" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_shoulder_pitch_link.STL" />
++      </geometry>
++      <material name="h1_2_material_21">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_shoulder_pitch_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_shoulder_pitch_joint" type="revolute">
++    <origin xyz="0 -0.14806 0.42333" rpy="-0.2618 0 0" />
++    <parent link="torso_link" />
++    <child link="right_shoulder_pitch_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-3.14" upper="1.57" effort="40" velocity="9" />
++  </joint>
++  <link name="right_shoulder_roll_link">
++    <inertial>
++      <origin xyz="-0.030932 1E-06 -0.10609" rpy="0 0 0" />
++      <mass value="1.393" />
++      <inertia ixx="0.0018408" ixy="-3.98E-07" ixz="-0.00048324" iyy="0.001934638" iyz="-1.61E-07" izz="0.000617733" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_shoulder_roll_link.STL" />
++      </geometry>
++      <material name="h1_2_material_22">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_shoulder_roll_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_shoulder_roll_joint" type="revolute">
++    <origin xyz="0.0342 -0.061999 -0.0060011" rpy="0.2618 0 0" />
++    <parent link="right_shoulder_pitch_link" />
++    <child link="right_shoulder_roll_link" />
++    <axis xyz="1 0 0" />
++    <limit lower="-3.4" upper="0.38" effort="40" velocity="9" />
++  </joint>
++  <link name="right_shoulder_yaw_link">
++    <inertial>
++      <origin xyz="0.004583 -0.001128 -0.001128" rpy="0 0 0" />
++      <mass value="1.505" />
++      <inertia ixx="0.004199" ixy="1.7786E-05" ixz="0.00018372" iyy="0.0043139" iyz="-9.278E-05" izz="0.00065755" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_shoulder_yaw_link.STL" />
++      </geometry>
++      <material name="h1_2_material_23">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_shoulder_yaw_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_shoulder_yaw_joint" type="revolute">
++    <origin xyz="-0.0342 0 -0.1456" rpy="0 0 0" />
++    <parent link="right_shoulder_roll_link" />
++    <child link="right_shoulder_yaw_link" />
++    <axis xyz="0 0 1" />
++    <limit lower="-3.01" upper="2.66" effort="18" velocity="20" />
++  </joint>
++  <link name="right_elbow_link">
++    <inertial>
++      <origin xyz="0.077092 0.028751 -0.009714 " rpy="0 0 0" />
++      <mass value="0.691" />
++      <inertia ixx="0.000318491" ixy="-0.000224554" ixz="6.62076E-05" iyy="0.000861224" iyz="2.3329E-05" izz="0.000897899" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_elbow_link.STL" />
++      </geometry>
++      <material name="h1_2_material_24">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_elbow_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_elbow_joint" type="revolute">
++    <origin xyz="0.006 -0.0329 -0.182" rpy="0 0 0" />
++    <parent link="right_shoulder_yaw_link" />
++    <child link="right_elbow_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-0.95" upper="3.18" effort="18" velocity="20" />
++  </joint>
++  <link name="right_wrist_roll_link">
++    <inertial>
++      <origin xyz="0.035281 -0.002320 0.000337" rpy="0 0 0" />
++      <mass value="0.683" />
++      <inertia ixx="0.000313275" ixy="0.000016521" ixz="-0.000002501" iyy="0.000310412" iyz="0.000005435" izz="0.000345998" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_wrist_roll_link.STL" />
++      </geometry>
++      <material name="h1_2_material_25">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <geometry>
++        <mesh filename="meshes/right_wrist_roll_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_wrist_roll_joint" type="revolute">
++    <origin xyz="0.121 0.0329 -0.011" rpy="0 0 0" />
++    <parent link="right_elbow_link" />
++    <child link="right_wrist_roll_link" />
++    <axis xyz="1 0 0" />
++    <limit lower="-2.75" upper="3.01" effort="19" velocity="31.4" />
++  </joint>
++  <link name="right_wrist_pitch_link">
++    <inertial>
++      <origin xyz="0.020395 0.000036 -0.002973" rpy="0 0 0" />
++      <mass value="0.484" />
++      <inertia ixx="0.000071364" ixy="0.000000308" ixz="0.000001485" iyy="0.000069915" iyz="-0.000000088" izz="0.000070702" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/right_wrist_pitch_link.STL" />
++      </geometry>
++      <material name="h1_2_material_26">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++    <collision>
++      <geometry>
++        <mesh filename="meshes/right_wrist_pitch_link.STL" />
++      </geometry>
++    </collision>
++  </link>
++  <joint name="right_wrist_pitch_joint" type="revolute">
++    <origin xyz="0.087 0 0" rpy="0 0 0" />
++    <parent link="right_wrist_roll_link" />
++    <child link="right_wrist_pitch_link" />
++    <axis xyz="0 1 0" />
++    <limit lower="-0.4625" upper="0.4625" effort="19" velocity="31.4" />
++  </joint>
++  <link name="right_wrist_yaw_link">
++    <inertial>
++      <origin xyz="0.027967 -0.000096 0.000739" rpy="0 0 0" />
++      <mass value="0.124" />
++      <inertia ixx="137.3e-6" ixy="0.171e-6" ixz="2.942e-6" iyy="169.998e-6" iyz="0.025e-6" izz="84.808e-6" />
++    </inertial>
++    <visual>
++      <origin xyz="0 0 0" rpy="0 0 0" />
++      <geometry>
++        <mesh filename="meshes/wrist_yaw_link.STL" />
++      </geometry>
++      <material name="h1_2_material_27">
++        <color rgba="0.1 0.1 0.1 1" />
++      </material>
++    </visual>
++  </link>
++  <joint name="right_wrist_yaw_joint" type="revolute">
++    <origin xyz="0.020 0 0" rpy="0 0 0" />
++    <parent link="right_wrist_pitch_link" />
++    <child link="right_wrist_yaw_link" />
++    <axis xyz="0 0 1" />
++    <limit lower="-1.27" upper="1.27" effort="19" velocity="31.4" />
++  </joint>
++</robot>
+diff --git a/holoretarget/assets/unitree_h1_2/h1_2_handless.xml b/holoretarget/assets/unitree_h1_2/h1_2_handless.xml
+new file mode 100644
+index 0000000..4f90d65
+--- /dev/null
++++ b/holoretarget/assets/unitree_h1_2/h1_2_handless.xml
+@@ -0,0 +1,256 @@
++<mujoco model="h1_2">
++  <compiler angle="radian" meshdir="meshes/" autolimits="true"/>
++  <asset>
++    <mesh name="pelvis" file="pelvis.STL"/>
++    <mesh name="left_hip_yaw_link" file="left_hip_yaw_link.STL"/>
++    <mesh name="left_hip_pitch_link" file="left_hip_pitch_link.STL"/>
++    <mesh name="left_hip_roll_link" file="left_hip_roll_link.STL"/>
++    <mesh name="left_knee_link" file="left_knee_link.STL"/>
++    <mesh name="left_ankle_pitch_link" file="left_ankle_pitch_link.STL"/>
++    <mesh name="left_ankle_roll_link" file="left_ankle_roll_link.STL"/>
++    <mesh name="right_hip_yaw_link" file="right_hip_yaw_link.STL"/>
++    <mesh name="right_hip_pitch_link" file="right_hip_pitch_link.STL"/>
++    <mesh name="right_hip_roll_link" file="right_hip_roll_link.STL"/>
++    <mesh name="right_knee_link" file="right_knee_link.STL"/>
++    <mesh name="right_ankle_pitch_link" file="right_ankle_pitch_link.STL"/>
++    <mesh name="right_ankle_roll_link" file="right_ankle_roll_link.STL"/>
++    <mesh name="torso_link" file="torso_link.STL"/>
++    <mesh name="left_shoulder_pitch_link" file="left_shoulder_pitch_link.STL"/>
++    <mesh name="left_shoulder_roll_link" file="left_shoulder_roll_link.STL"/>
++    <mesh name="left_shoulder_yaw_link" file="left_shoulder_yaw_link.STL"/>
++    <mesh name="left_elbow_link" file="left_elbow_link.STL"/>
++    <mesh name="left_wrist_roll_link" file="left_wrist_roll_link.STL"/>
++    <mesh name="left_wrist_pitch_link" file="left_wrist_pitch_link.STL"/>
++    <mesh name="wrist_yaw_link" file="wrist_yaw_link.STL"/>
++    <mesh name="right_shoulder_pitch_link" file="right_shoulder_pitch_link.STL"/>
++    <mesh name="right_shoulder_roll_link" file="right_shoulder_roll_link.STL"/>
++    <mesh name="right_shoulder_yaw_link" file="right_shoulder_yaw_link.STL"/>
++    <mesh name="right_elbow_link" file="right_elbow_link.STL"/>
++    <mesh name="right_wrist_roll_link" file="right_wrist_roll_link.STL"/>
++    <mesh name="right_wrist_pitch_link" file="right_wrist_pitch_link.STL"/>
++    <mesh name="logo_link" file="logo_link.STL"/>
++  </asset>
++  <worldbody>
++    <body name="pelvis" pos="0 0 1.03">
++      <inertial pos="-0.0004 3.7e-05 -0.046864" quat="0.497097 0.496809 -0.503132 0.502925" mass="5.983" diaginertia="0.0531565 0.0491678 0.00902583"/>
++      <joint name="floating_base_joint" type="free" limited="false" actuatorfrclimited="false"/>
++      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="pelvis"/>
++      <geom size="0.05" rgba="0.1 0.1 0.1 1"/>
++      <body name="left_hip_yaw_link" pos="0 0.0875 -0.1632">
++        <inertial pos="0 -0.026197 0.006647" quat="0.704899 -0.0553755 0.0548434 0.705013" mass="2.829" diaginertia="0.00574303 0.00455361 0.00349461"/>
++        <joint name="left_hip_yaw_joint" pos="0 0 0" axis="0 0 1" range="-0.43 0.43" actuatorfrcrange="-200 200"/>
++        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_hip_yaw_link"/>
++        <geom size="0.01 0.01" pos="0.02 0 0" quat="0.707107 0 0.707107 0" type="cylinder" rgba="0.1 0.1 0.1 1"/>
++        <body name="left_hip_pitch_link" pos="0 0.0755 0">
++          <inertial pos="-0.00781 -0.004724 -6.3e-05" quat="0.701575 0.711394 0.0330266 0.0249149" mass="2.92" diaginertia="0.00560661 0.00445055 0.00385068"/>
++          <joint name="left_hip_pitch_joint" pos="0 0 0" axis="0 1 0" range="-3.14 2.5" actuatorfrcrange="-200 200"/>
++          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_hip_pitch_link"/>
++          <geom size="0.02 0.1" pos="0 0 -0.2" type="cylinder" rgba="0.1 0.1 0.1 1"/>
++          <body name="left_hip_roll_link">
++            <inertial pos="0.004171 -0.008576 -0.194509" quat="0.634842 0.0146079 0.0074063 0.772469" mass="4.962" diaginertia="0.0480229 0.0462788 0.00887409"/>
++            <joint name="left_hip_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.43 3.14" actuatorfrcrange="-200 200"/>
++            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_hip_roll_link"/>
++            <geom size="0.02 0.005" pos="0 0.06 0" quat="0.707107 0.707107 0 0" type="cylinder" rgba="0.1 0.1 0.1 1"/>
++            <body name="left_knee_link" pos="0 0 -0.4">
++              <inertial pos="0.000179 0.000121 -0.168936" quat="0.416585 0.0104983 0.00514003 0.909021" mass="3.839" diaginertia="0.0391044 0.038959 0.00501125"/>
++              <joint name="left_knee_joint" pos="0 0 0" axis="0 1 0" range="-0.12 2.19" actuatorfrcrange="-300 300"/>
++              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_knee_link"/>
++              <geom size="0.02 0.1" pos="0 0 -0.2" type="cylinder" rgba="0.1 0.1 0.1 1"/>
++              <body name="left_ankle_pitch_link" pos="0 0 -0.4">
++                <inertial pos="-0.000294 0 -0.010794" quat="0.999984 0 -0.00574445 0" mass="0.102" diaginertia="2.39454e-05 2.1837e-05 1.34126e-05"/>
++                <joint name="left_ankle_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.897334 0.523598" actuatorfrcrange="-60 60"/>
++                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_ankle_pitch_link"/>
++                <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="left_ankle_pitch_link"/>
++                <body name="left_ankle_roll_link" pos="0 0 -0.02">
++                  <inertial pos="0.029589 0 -0.015973" quat="0 0.725858 0 0.687845" mass="0.747" diaginertia="0.00359178 0.00343534 0.000640307"/>
++                  <joint name="left_ankle_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.261799 0.261799" actuatorfrcrange="-40 40"/>
++                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_ankle_roll_link"/>
++                  <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="left_ankle_roll_link"/>
++                </body>
++              </body>
++            </body>
++          </body>
++        </body>
++      </body>
++      <body name="right_hip_yaw_link" pos="0 -0.0875 -0.1632">
++        <inertial pos="0 0.026197 0.006647" quat="0.705013 0.0548434 -0.0553755 0.704899" mass="2.829" diaginertia="0.00574303 0.00455361 0.00349461"/>
++        <joint name="right_hip_yaw_joint" pos="0 0 0" axis="0 0 1" range="-0.43 0.43" actuatorfrcrange="-200 200"/>
++        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_hip_yaw_link"/>
++        <geom size="0.01 0.01" pos="0.02 0 0" quat="0.707107 0 0.707107 0" type="cylinder" rgba="0.1 0.1 0.1 1"/>
++        <body name="right_hip_pitch_link" pos="0 -0.0755 0">
++          <inertial pos="-0.00781 0.004724 -6.3e-05" quat="0.711394 0.701575 -0.0249149 -0.0330266" mass="2.92" diaginertia="0.00560661 0.00445055 0.00385068"/>
++          <joint name="right_hip_pitch_joint" pos="0 0 0" axis="0 1 0" range="-3.14 2.5" actuatorfrcrange="-200 200"/>
++          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_hip_pitch_link"/>
++          <geom size="0.02 0.1" pos="0 0 -0.2" type="cylinder" rgba="0.1 0.1 0.1 1"/>
++          <body name="right_hip_roll_link">
++            <inertial pos="0.004171 0.008576 -0.194509" quat="0.772469 0.0074063 0.0146079 0.634842" mass="4.962" diaginertia="0.0480229 0.0462788 0.00887409"/>
++            <joint name="right_hip_roll_joint" pos="0 0 0" axis="1 0 0" range="-3.14 0.43" actuatorfrcrange="-200 200"/>
++            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_hip_roll_link"/>
++            <geom size="0.02 0.005" pos="0 -0.06 0" quat="0.707107 0.707107 0 0" type="cylinder" rgba="0.1 0.1 0.1 1"/>
++            <body name="right_knee_link" pos="0 0 -0.4">
++              <inertial pos="0.000179 -0.000121 -0.168936" quat="0.909021 0.00514003 0.0104983 0.416585" mass="3.839" diaginertia="0.0391044 0.038959 0.00501125"/>
++              <joint name="right_knee_joint" pos="0 0 0" axis="0 1 0" range="-0.12 2.19" actuatorfrcrange="-300 300"/>
++              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_knee_link"/>
++              <geom size="0.02 0.1" pos="0 0 -0.2" type="cylinder" rgba="0.1 0.1 0.1 1"/>
++              <body name="right_ankle_pitch_link" pos="0 0 -0.4">
++                <inertial pos="-0.000294 0 -0.010794" quat="0.999984 0 -0.00574445 0" mass="0.102" diaginertia="2.39454e-05 2.1837e-05 1.34126e-05"/>
++                <joint name="right_ankle_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.897334 0.523598" actuatorfrcrange="-60 60"/>
++                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_ankle_pitch_link"/>
++                <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="right_ankle_pitch_link"/>
++                <body name="right_ankle_roll_link" pos="0 0 -0.02">
++                  <inertial pos="0.029589 0 -0.015973" quat="0 0.725858 0 0.687845" mass="0.747" diaginertia="0.00359178 0.00343534 0.000640307"/>
++                  <joint name="right_ankle_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.261799 0.261799" actuatorfrcrange="-40 40"/>
++                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_ankle_roll_link"/>
++                  <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="right_ankle_roll_link"/>
++                </body>
++              </body>
++            </body>
++          </body>
++        </body>
++      </body>
++      <body name="torso_link">
++        <inertial pos="0.000489 0.002797 0.20484" quat="0.999989 -0.00130808 -0.00282289 -0.00349105" mass="17.789" diaginertia="0.487315 0.409628 0.127837"/>
++        <joint name="torso_joint" pos="0 0 0" axis="0 0 1" range="-2.35 2.35" actuatorfrcrange="-200 200"/>
++        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="torso_link"/>
++        <geom size="0.04 0.08 0.05" pos="0 0 0.15" type="box" rgba="0.1 0.1 0.1 1"/>
++        <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="1 1 1 1" mesh="logo_link"/>
++        <site name="imu" size="0.01" pos="-0.04452 -0.01891 0.27756"/>
++        <body name="left_shoulder_pitch_link" pos="0 0.14806 0.42333" quat="0.991445 0.130526 0 0">
++          <inertial pos="0.003053 0.06042 -0.0059" quat="0.761799 0.645681 -0.0378496 -0.0363943" mass="1.327" diaginertia="0.000588757 0.00053309 0.000393023"/>
++          <joint name="left_shoulder_pitch_joint" pos="0 0 0" axis="0 1 0" range="-3.14 1.57" actuatorfrcrange="-40 40"/>
++          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_shoulder_pitch_link"/>
++          <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="left_shoulder_pitch_link"/>
++          <body name="left_shoulder_roll_link" pos="0.0342 0.061999 -0.0060011" quat="0.991445 -0.130526 0 0">
++            <inertial pos="-0.030932 -1e-06 -0.10609" quat="0.986055 0.000456937 0.166408 0.00213553" mass="1.393" diaginertia="0.00200869 0.00193464 0.000449847"/>
++            <joint name="left_shoulder_roll_joint" pos="0 0 0" axis="1 0 0" range="-0.38 3.4" actuatorfrcrange="-40 40"/>
++            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_shoulder_roll_link"/>
++            <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="left_shoulder_roll_link"/>
++            <body name="left_shoulder_yaw_link" pos="-0.0342 0 -0.1456">
++              <inertial pos="0.004583 0.001128 -0.001128" quat="0.663644 -0.0108866 -0.0267235 0.747492" mass="1.505" diaginertia="0.00431782 0.00420697 0.000645658"/>
++              <joint name="left_shoulder_yaw_joint" pos="0 0 0" axis="0 0 1" range="-2.66 3.01" actuatorfrcrange="-18 18"/>
++              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_shoulder_yaw_link"/>
++              <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="left_shoulder_yaw_link"/>
++              <body name="left_elbow_link" pos="0.006 0.0329 -0.182">
++                <inertial pos="0.077092 -0.028751 -0.009714" quat="0.544921 0.610781 0.423352 0.388305" mass="0.691" diaginertia="0.000942091 0.000905273 0.00023025"/>
++                <joint name="left_elbow_joint" pos="0 0 0" axis="0 1 0" range="-0.95 3.18" actuatorfrcrange="-18 18"/>
++                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_elbow_link"/>
++                <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="left_elbow_link"/>
++                <body name="left_wrist_roll_link" pos="0.121 -0.0329 -0.011">
++                  <inertial pos="0.035281 -0.00232 0.000337" quat="0.334998 0.622198 -0.240131 0.66557" mass="0.683" diaginertia="0.00034681 0.000328248 0.000294628"/>
++                  <joint name="left_wrist_roll_joint" pos="0 0 0" axis="1 0 0" range="-3.01 2.75" actuatorfrcrange="-19 19"/>
++                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_wrist_roll_link"/>
++                  <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="left_wrist_roll_link"/>
++                  <body name="left_wrist_pitch_link" pos="0.087 0 0">
++                    <inertial pos="0.020395 3.6e-05 -0.002973" quat="0.915893 -0.228405 -0.327262 -0.0432527" mass="0.484" diaginertia="7.25675e-05 7.00325e-05 6.9381e-05"/>
++                    <joint name="left_wrist_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.4625 0.4625" actuatorfrcrange="-19 19"/>
++                    <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="left_wrist_pitch_link"/>
++                    <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="left_wrist_pitch_link"/>
++                    <body name="left_wrist_yaw_link" pos="0.02 0 0">
++                      <inertial pos="0.027967 9.6e-05 0.000739" quat="0.704961 -0.0198461 -0.019614 0.708697" mass="0.124" diaginertia="0.000169999 0.000137463 8.46436e-05"/>
++                      <joint name="left_wrist_yaw_joint" pos="0 0 0" axis="0 0 1" range="-1.27 1.27" actuatorfrcrange="-19 19"/>
++                      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="wrist_yaw_link"/>
++                    </body>
++                  </body>
++                </body>
++              </body>
++            </body>
++          </body>
++        </body>
++        <body name="right_shoulder_pitch_link" pos="0 -0.14806 0.42333" quat="0.991445 -0.130526 0 0">
++          <inertial pos="0.003053 -0.06042 -0.0059" quat="0.645681 0.761799 0.0363943 0.0378496" mass="1.327" diaginertia="0.000588757 0.00053309 0.000393023"/>
++          <joint name="right_shoulder_pitch_joint" pos="0 0 0" axis="0 1 0" range="-3.14 1.57" actuatorfrcrange="-40 40"/>
++          <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_shoulder_pitch_link"/>
++          <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="right_shoulder_pitch_link"/>
++          <body name="right_shoulder_roll_link" pos="0.0342 -0.061999 -0.0060011" quat="0.991445 0.130526 0 0">
++            <inertial pos="-0.030932 1e-06 -0.10609" quat="0.986055 -0.000456937 0.166408 -0.00213553" mass="1.393" diaginertia="0.00200869 0.00193464 0.000449847"/>
++            <joint name="right_shoulder_roll_joint" pos="0 0 0" axis="1 0 0" range="-3.4 0.38" actuatorfrcrange="-40 40"/>
++            <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_shoulder_roll_link"/>
++            <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="right_shoulder_roll_link"/>
++            <body name="right_shoulder_yaw_link" pos="-0.0342 0 -0.1456">
++              <inertial pos="0.004583 -0.001128 -0.001128" quat="0.747492 -0.0267235 -0.0108866 0.663644" mass="1.505" diaginertia="0.00431782 0.00420697 0.000645658"/>
++              <joint name="right_shoulder_yaw_joint" pos="0 0 0" axis="0 0 1" range="-3.01 2.66" actuatorfrcrange="-18 18"/>
++              <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_shoulder_yaw_link"/>
++              <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="right_shoulder_yaw_link"/>
++              <body name="right_elbow_link" pos="0.006 -0.0329 -0.182">
++                <inertial pos="0.077092 0.028751 -0.009714" quat="0.388305 0.423352 0.610781 0.544921" mass="0.691" diaginertia="0.000942091 0.000905273 0.00023025"/>
++                <joint name="right_elbow_joint" pos="0 0 0" axis="0 1 0" range="-0.95 3.18" actuatorfrcrange="-18 18"/>
++                <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_elbow_link"/>
++                <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="right_elbow_link"/>
++                <body name="right_wrist_roll_link" pos="0.121 0.0329 -0.011">
++                  <inertial pos="0.035281 -0.00232 0.000337" quat="0.334998 0.622198 -0.240131 0.66557" mass="0.683" diaginertia="0.00034681 0.000328248 0.000294628"/>
++                  <joint name="right_wrist_roll_joint" pos="0 0 0" axis="1 0 0" range="-2.75 3.01" actuatorfrcrange="-19 19"/>
++                  <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_wrist_roll_link"/>
++                  <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="right_wrist_roll_link"/>
++                  <body name="right_wrist_pitch_link" pos="0.087 0 0">
++                    <inertial pos="0.020395 3.6e-05 -0.002973" quat="0.915893 -0.228405 -0.327262 -0.0432527" mass="0.484" diaginertia="7.25675e-05 7.00325e-05 6.9381e-05"/>
++                    <joint name="right_wrist_pitch_joint" pos="0 0 0" axis="0 1 0" range="-0.4625 0.4625" actuatorfrcrange="-19 19"/>
++                    <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="right_wrist_pitch_link"/>
++                    <geom type="mesh" rgba="0.1 0.1 0.1 1" mesh="right_wrist_pitch_link"/>
++                    <body name="right_wrist_yaw_link" pos="0.02 0 0">
++                      <inertial pos="0.027967 -9.6e-05 0.000739" quat="0.708697 -0.019614 -0.0198461 0.704961" mass="0.124" diaginertia="0.000169999 0.000137463 8.46436e-05"/>
++                      <joint name="right_wrist_yaw_joint" pos="0 0 0" axis="0 0 1" range="-1.27 1.27" actuatorfrcrange="-19 19"/>
++                      <geom type="mesh" contype="0" conaffinity="0" group="1" density="0" rgba="0.1 0.1 0.1 1" mesh="wrist_yaw_link"/>
++                    </body>
++                  </body>
++                </body>
++              </body>
++            </body>
++          </body>
++        </body>
++      </body>
++    </body>
++  </worldbody>
++
++
++  <actuator>
++    <motor name="left_hip_yaw_joint" joint="left_hip_yaw_joint"/>
++    <motor name="left_hip_pitch_joint" joint="left_hip_pitch_joint"/>
++    <motor name="left_hip_roll_joint" joint="left_hip_roll_joint"/>
++    <motor name="left_knee_joint" joint="left_knee_joint"/>
++    <motor name="left_ankle_pitch_joint" joint="left_ankle_pitch_joint"/>
++    <motor name="left_ankle_roll_joint" joint="left_ankle_roll_joint"/>
++    <motor name="right_hip_yaw_joint" joint="right_hip_yaw_joint"/>
++    <motor name="right_hip_pitch_joint" joint="right_hip_pitch_joint"/>
++    <motor name="right_hip_roll_joint" joint="right_hip_roll_joint"/>
++    <motor name="right_knee_joint" joint="right_knee_joint"/>
++    <motor name="right_ankle_pitch_joint" joint="right_ankle_pitch_joint"/>
++    <motor name="right_ankle_roll_joint" joint="right_ankle_roll_joint"/>
++    <motor name="torso_joint" joint="torso_joint"/>
++    <motor name="left_shoulder_pitch_joint" joint="left_shoulder_pitch_joint"/>
++    <motor name="left_shoulder_roll_joint" joint="left_shoulder_roll_joint"/>
++    <motor name="left_shoulder_yaw_joint" joint="left_shoulder_yaw_joint"/>
++    <motor name="left_elbow_joint" joint="left_elbow_joint"/>
++    <motor name="left_wrist_roll_joint" joint="left_wrist_roll_joint"/>
++    <motor name="left_wrist_pitch_joint" joint="left_wrist_pitch_joint"/>
++    <motor name="left_wrist_yaw_joint" joint="left_wrist_yaw_joint"/>
++    <motor name="right_shoulder_pitch_joint" joint="right_shoulder_pitch_joint"/>
++    <motor name="right_shoulder_roll_joint" joint="right_shoulder_roll_joint"/>
++    <motor name="right_shoulder_yaw_joint" joint="right_shoulder_yaw_joint"/>
++    <motor name="right_elbow_joint" joint="right_elbow_joint"/>
++    <motor name="right_wrist_roll_joint" joint="right_wrist_roll_joint"/>
++    <motor name="right_wrist_pitch_joint" joint="right_wrist_pitch_joint"/>
++    <motor name="right_wrist_yaw_joint" joint="right_wrist_yaw_joint"/>
++  </actuator>
++
++  <sensor>
++    <gyro name="imu-angular-velocity" site="imu" noise="5e-4" cutoff="34.9"/>
++    <accelerometer name="imu-linear-acceleration" site="imu" noise="1e-2" cutoff="157"/>
++  </sensor>
++
++  <!-- setup scene -->
++  <statistic center="1.0 0.7 1.5" extent="0.8"/>
++  <visual>
++    <headlight diffuse="0.6 0.6 0.6" ambient="0.1 0.1 0.1" specular="0.9 0.9 0.9"/>
++    <rgba haze="0.15 0.25 0.35 1"/>
++    <global azimuth="-140" elevation="-20"/>
++  </visual>
++  <asset>
++    <texture type="skybox" builtin="flat" rgb1="0 0 0" rgb2="0 0 0" width="512" height="3072"/>
++    <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4" rgb2="0.1 0.2 0.3" markrgb="0.8 0.8 0.8" width="300" height="300"/>
++    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5" reflectance="0.2"/>
++  </asset>
++  <worldbody>
++    <light pos="1 0 3.5" dir="0 0 -1" directional="true"/>
++    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane"/>
++  </worldbody>
++</mujoco>
+\ No newline at end of file

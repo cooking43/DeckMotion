@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<!-- Simulation engineering assumptions, not calibrated physical hardware. -->
+<robot name="h1_2_engineering_gimbal">
+  <link name="base">
+    <inertial><mass value="1"/><origin xyz="0 0 -0.25"/><inertia ixx="0.001" ixy="0" ixz="0" iyy="0.001" iyz="0" izz="0.001"/></inertial>
+    <visual><origin xyz="0 0 -0.25"/><geometry><box size="0.6 0.6 0.1"/></geometry><material name="base_gray"><color rgba="0.2 0.23 0.28 1"/></material></visual>
+  </link>
+  <link name="roll_frame">
+    <inertial><mass value="20"/><inertia ixx="1.6833333333333333" ixy="0" ixz="0" iyy="1.6833333333333333" iyz="0" izz="3.3333333333333333"/></inertial>
+  </link>
+  <joint name="roll" type="revolute">
+    <parent link="base"/><child link="roll_frame"/><origin xyz="0 0 -0.05"/><axis xyz="1 0 0"/>
+    <limit lower="-0.17453292519943295" upper="0.17453292519943295" effort="5000" velocity="10"/>
+    <dynamics damping="0" friction="0"/>
+  </joint>
+  <link name="deck">
+    <inertial><mass value="400"/><inertia ixx="533.6666666666666" ixy="0" ixz="0" iyy="533.6666666666666" iyz="0" izz="1066.6666666666667"/></inertial>
+    <visual><geometry><box size="4 4 0.1"/></geometry><material name="deck_blue"><color rgba="0.32 0.42 0.56 1"/></material></visual>
+    <collision><geometry><box size="4 4 0.1"/></geometry></collision>
+  </link>
+  <joint name="pitch" type="revolute">
+    <parent link="roll_frame"/><child link="deck"/><axis xyz="0 1 0"/>
+    <limit lower="-0.17453292519943295" upper="0.17453292519943295" effort="5000" velocity="10"/>
+    <dynamics damping="0" friction="0"/>
+  </joint>
+</robot>

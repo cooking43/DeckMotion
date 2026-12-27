@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+title: "DeckMotion: Humanoid Motion Tracking on Moving Support Surfaces"
+message: "Please cite DeckMotion and the original work that you build on. The README lists the HoloMotion and LAFAN1 references."
+type: software
+authors:
+  - name: DeckMotion contributors
+version: 1.0.0
+repository-code: https://github.com/cooking43/DeckMotion
+license: Apache-2.0

@@ -1,0 +1,68 @@
+--- a/holomotion/src/algo/ppo_tf.py
++++ b/holomotion/src/algo/ppo_tf.py
+@@ -1771,6 +1771,12 @@
+                 )
+ 
+     def update(self):
++        # DeckMotion hooks extend the policy update without changing native PPO defaults.
++        from contextlib import nullcontext
++
++        hooks = getattr(self, "_deckmotion_hooks", None)
++        if hooks is not None:
++            hooks.begin_update()
+         actor_unwrapped = self.accelerator.unwrap_model(self.actor)
+         actor_policy = actor_unwrapped.actor_module
+         actor_policy.set_collect_routing_stats(False)
+@@ -1906,7 +1912,8 @@
+ 
+             b, t = int(obs_b.batch_size[0]), int(obs_b.batch_size[1])
+             critic_obs_flat = obs_b.flatten(0, 1)
+-            with self.accelerator.autocast():
++            context = hooks.policy_context() if hooks is not None else nullcontext()
++            with self.accelerator.autocast(), context:
+                 actor_out = self.actor(
+                     obs_b,
+                     actions=actions_b,
+@@ -1989,6 +1996,10 @@
+                 value_loss = (v_err * valid_tok).sum() / valid_count
+ 
+             actor_loss = surrogate_loss
++            if hooks is not None:
++                actor_loss = actor_loss + hooks.policy_loss(
++                    valid_tok, obs_b, actions_b, attn_mask_b, actor_out
++                )
+             critic_loss = self.value_loss_coef * value_loss
+             aux_base_lin_vel_loss = None
+             aux_root_height_loss = None
+@@ -2318,6 +2329,8 @@
+ 
+             self.actor_optimizer.zero_grad()
+             self.critic_optimizer.zero_grad()
++            if hooks is not None and hooks.optimizer is not None:
++                hooks.optimizer.zero_grad(set_to_none=True)
+             self.accelerator.backward(actor_loss)
+             self.accelerator.backward(critic_loss)
+ 
+@@ -2328,8 +2341,14 @@
+                 self.accelerator.clip_grad_norm_(
+                     self.critic.parameters(), self.max_grad_norm
+                 )
++                if hooks is not None and hooks.optimizer is not None:
++                    self.accelerator.clip_grad_norm_(
++                        hooks.residual.parameters(), self.max_grad_norm
++                    )
+             self.actor_optimizer.step()
+             self.critic_optimizer.step()
++            if hooks is not None and hooks.optimizer is not None:
++                hooks.optimizer.step()
+ 
+             num_updates += 1
+             mean_value_loss += float(value_loss.item())
+@@ -2525,5 +2544,7 @@
+                 reduced_out[k] = float(reduced_t.item())
+             loss_out = reduced_out
+ 
++        if hooks is not None:
++            loss_out.update(hooks.metrics(num_updates))
+         self._post_update_hook(loss_out)
+         return loss_out
